@@ -160,10 +160,22 @@ class MemoryManager:
         self.enabled = enabled
 
     def load(self) -> list[dict]:
-        if not self.enabled or not self.path.exists():
+        if not self.enabled:
+            return []
+        target = self.path
+        if not target.exists() and target.name == ".riftshell_ai_memory.json":
+            legacy = target.with_name(".sanushell_ai_memory.json")
+            if legacy.exists():
+                try:
+                    data = json.loads(legacy.read_text(encoding="utf-8"))
+                    target.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                    legacy.unlink(missing_ok=True)
+                except Exception:
+                    target = legacy
+        if not target.exists():
             return []
         try:
-            with open(self.path, "r", encoding="utf-8") as f:
+            with open(target, "r", encoding="utf-8") as f:
                 return json.load(f)
         except json.JSONDecodeError:
             return []

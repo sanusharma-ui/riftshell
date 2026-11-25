@@ -1,0 +1,721 @@
+"""ui/orbit/panel.py - Output-only Orbit AI Copilot panel.
+
+Receives prompts routed from the unified terminal input bar via `@orbit` / `@o`
+and displays Orbit's reasoning, analysis, diffs, and step status without a
+duplicate input bar.
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+from time import perf_counter
+
+from PySide6.QtCore import QSettings, Qt, QTimer, Signal
+from PySide6.QtGui import QFont, QTextCursor, QTextOption
+from PySide6.QtWidgets import (
+    QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox,
+    QPushButton, QTextEdit, QVBoxLayout, QWidget,
+)
+
+from ai.agent_run import AgentRun
+from ai.desktop_settings import load_desktop_config, load_mode_preferences
+from ai.provider_runtime import PROVIDER_RUNTIME
+from ai.safety import SafetyPolicy
+from ui.input_router import pending_action_reply
+from ui.orbit.workers import OrbitWorker, PreviewWorker
+from ui.widgets import _mw_attr, _paint_hud_brackets, animate_dialog_flip_open
+
+
+class OrbitPanel(QFrame):
+    action_requested = Signal(object, bool, object)
+    output_ready = Signal(object, str)
+    collapse_requested = Signal()
+    approval_state_changed = Signal(bool, str, str)  # (active, headline, detail)
+
+    def __init__(self, session_provider, parent=None):
+        super().__init__(parent)
+        self.setObjectName("inspector")
+        self.session_provider = session_provider
+        self.safety = SafetyPolicy()
+        self.planner = None
+        self.worker: OrbitWorker | None = None
+        self.pending_action = None
+        self.pending_snapshots = None
+        self.task = None
+        self.task_session = None
+        self.task_cwd = None
+        self.executing = False
+        self._thinking = False
+        self.continue_timer = QTimer(self)
+        self.continue_timer.setSingleShot(True)
+        self.continue_timer.timeout.connect(self._continue_task)
+
+        heading = QLabel("◈  ORBIT AI COPILOT")
+        heading.setObjectName("sectionTitle")
+        hf = heading.font()
+        hf.setLetterSpacing(QFont.PercentageSpacing, 108)
+        heading.setFont(hf)
+
+        self.thinking_indicator = QLabel("IDLE")
+        self.thinking_indicator.setObjectName("statusPill")
+        self.thinking_timer = QTimer(self)
+        self.thinking_timer.timeout.connect(self._advance_thinking_indicator)
+        self.thinking_frame = 0
+
+        self.collapse_btn = QPushButton("»")
+        self.collapse_btn.setObjectName("railToggleBtn")
+        self.collapse_btn.setFixedSize(42, 36)
+        self.collapse_btn.setToolTip("Collapse Orbit Panel")
+        self.collapse_btn.setCursor(Qt.PointingHandCursor)
+        self.collapse_btn.clicked.connect(self.collapse_requested.emit)
+
+        self.stream_timer = QTimer(self)
+        self.stream_timer.timeout.connect(self._stream_next_chunk)
+        self.stream_text = ""
+        self.stream_index = 0
+        self.stream_message_index: int | None = None
+        self.stream_done = None
+        self._preview_worker = None
+        self.messages: list[tuple[str, str]] = []
+        self._last_rendered_count = 0
+
+        self.status = QLabel("Type @orbit <question> in the command bar to ask Orbit.")
+        self.status.setObjectName("orbitStatusBanner")
+        self.status.setWordWrap(True)
+
+        self.conversation = QTextEdit()
+        self.conversation.setObjectName("orbitConversation")
+        self.conversation.setReadOnly(True)
+        self.conversation.setMinimumHeight(240)
+        self.conversation.setPlaceholderText(
+            "Orbit output appears here.\n\n"
+            "Try in the main input bar:\n"
+            "  @orbit explain this project\n"
+            "  @orbit check git status\n"
+            "  @o list largest files"
+        )
+        self.conversation.setLineWrapMode(QTextEdit.WidgetWidth)
+        self.conversation.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        self.conversation.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.conversation.document().setDocumentMargin(8)
+        self.conversation.document().setDefaultStyleSheet("""
+            body, p, div, span {
+                white-space: pre-wrap;
+                overflow-wrap: anywhere;
+                word-break: break-word;
+                line-height: 145%;
+                min-width: 0;
+            }
+            pre, code {
+                white-space: pre-wrap;
+                overflow-wrap: anywhere;
+                word-break: break-all;
+                font-family: "Cascadia Code", "JetBrains Mono", monospace;
+                font-size: 12.5px;
+                line-height: 142%;
+            }
+            a {
+                color: #C084FC;
+                overflow-wrap: anywhere;
+                word-break: break-all;
+            }
+        """)
+
+        self.approve_button = QPushButton("✓  Approve & run")
+        self.approve_button.setObjectName("approveButton")
+        self.approve_button.setEnabled(False)
+        self.reject_button = QPushButton("✕  Dismiss")
+        self.reject_button.setObjectName("dismissButton")
+        self.reject_button.setEnabled(False)
+        self.stop_button = QPushButton("■  Stop")
+        self.stop_button.setObjectName("stopButton")
+        self.stop_button.setEnabled(False)
+
+        self.review_row = QWidget()
+        review_layout = QHBoxLayout(self.review_row)
+        review_layout.setContentsMargins(0, 0, 0, 0)
+        review_layout.setSpacing(6)
+        review_layout.addWidget(self.approve_button, 1)
+        review_layout.addWidget(self.reject_button, 1)
+        self.review_row.setVisible(False)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        header = QHBoxLayout()
+        header.addWidget(heading)
+        header.addStretch()
+        header.addWidget(self.thinking_indicator)
+        header.addWidget(self.collapse_btn)
+        layout.addLayout(header)
+
+        mode_card = QFrame()
+        mode_card.setObjectName("modeBar")
+        mode_row = QHBoxLayout(mode_card)
+        mode_row.setContentsMargins(10, 6, 10, 6)
+        mode_row.setSpacing(8)
+        self.mode_selector = QComboBox()
+        self.mode_selector.setToolTip("Choose the budget for your next Orbit task")
+        self.mode_selector.currentIndexChanged.connect(self._select_mode)
+        mode_button = QPushButton("Modes…")
+        mode_button.clicked.connect(self._edit_modes)
+        mode_lbl = QLabel("MODE")
+        mode_lbl.setObjectName("eyebrow")
+        mode_row.addWidget(mode_lbl)
+        mode_row.addWidget(self.mode_selector, 1)
+        mode_row.addWidget(mode_button)
+        layout.addWidget(mode_card)
+
+        self._reload_modes()
+        layout.addWidget(self.status)
+        layout.addWidget(self.conversation, 1)
+        layout.addWidget(self.review_row)
+
+        footer = QFrame()
+        footer.setObjectName("orbitFooter")
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(10, 7, 10, 7)
+        footer_layout.setSpacing(8)
+        self.footer_hint = QLabel("◈  Prefix @orbit or @o in command bar")
+        self.footer_hint.setObjectName("sessionPath")
+        self.footer_hint.setWordWrap(True)
+        footer_layout.addWidget(self.footer_hint, 1)
+        footer_layout.addWidget(self.stop_button)
+        layout.addWidget(footer)
+
+        self.approve_button.clicked.connect(self.approve)
+        self.reject_button.clicked.connect(self.reject_pending)
+        self.stop_button.clicked.connect(self.stop_task)
+
+    @property
+    def can_accept_input(self) -> bool:
+        """True when Orbit is idle and ready to accept a new `@orbit` prompt."""
+        return (
+            not self._thinking
+            and not self.executing
+            and not self.continue_timer.isActive()
+            and self._preview_worker is None
+            and not (self.worker is not None and self.worker.isRunning())
+        )
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        _paint_hud_brackets(self)
+
+    def _set_pending_approval(self, active: bool, headline: str = "", detail: str = ""):
+        self.approve_button.setEnabled(active)
+        self.reject_button.setEnabled(active)
+        self.review_row.setVisible(active)
+        self.approval_state_changed.emit(active, headline, detail)
+
+    def _reload_modes(self):
+        self.mode_selector.blockSignals(True)
+        self.mode_selector.clear()
+        try:
+            modes, selected = load_mode_preferences()
+            for mode in modes:
+                self.mode_selector.addItem(mode.name, mode.name)
+                self.mode_selector.setItemData(
+                    self.mode_selector.count() - 1,
+                    f"~{mode.prompt_tokens} prompt tokens; {mode.output_tokens} output tokens; "
+                    f"{mode.max_files} files; {mode.max_steps} planning decisions",
+                    Qt.ToolTipRole,
+                )
+            self.mode_selector.setCurrentIndex(self.mode_selector.findData(selected.name))
+        except ValueError as exc:
+            self.status.setText(str(exc))
+        finally:
+            self.mode_selector.blockSignals(False)
+
+    def _select_mode(self, index):
+        if index >= 0:
+            settings = QSettings("RiftShell", "RiftShell")
+            settings.setValue("ai/mode", self.mode_selector.itemData(index))
+            settings.sync()
+
+    def _edit_modes(self):
+        from ui.orbit_modes import OrbitModesDialog
+        try:
+            dialog = OrbitModesDialog(self)
+            animate_dialog_flip_open(dialog, self.window() if self.window() else self)
+            if dialog.exec() == QDialog.Accepted:
+                self._reload_modes()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Orbit modes", str(exc))
+
+    def _set_thinking(self, thinking: bool):
+        was_ready = self.can_accept_input
+        if thinking:
+            self._thinking = True
+            self.thinking_frame = 0
+            self.thinking_indicator.setText("THINKING  |")
+            self.thinking_timer.start(110)
+            return
+        self._thinking = False
+        self.thinking_timer.stop()
+        self.thinking_indicator.setText("IDLE")
+        if not was_ready and self.can_accept_input:
+            PROVIDER_RUNTIME.record("input_ready")
+
+    def _advance_thinking_indicator(self):
+        frames = ("|", "/", "-", "\\")
+        self.thinking_indicator.setText(f"THINKING  {frames[self.thinking_frame % len(frames)]}")
+        self.thinking_frame += 1
+
+    def _ensure_planner(self, session):
+        config_loader = _mw_attr("load_desktop_config", load_desktop_config)
+        if self.planner is None:
+            from ai.llm import AgentPlanner
+            try:
+                _, mode = load_mode_preferences()
+            except Exception:
+                mode = None
+            config = config_loader()
+            if mode:
+                config = replace(config, orbit_mode=mode)
+            self.planner = AgentPlanner(
+                config=config,
+                command_names=session.shell.registry.all_names(),
+                command_catalog=session.shell.registry.catalog_entries(),
+                command_metadata=session.shell.registry.list_metadata(),
+                current_dir_provider=lambda: session.shell.ctx.cwd,
+                last_output_provider=lambda: session.shell.ctx.last_output,
+                cancelled=lambda: bool(self.task and self.task.stopped),
+                native_context_provider=getattr(session.shell, "native_context_provider", None),
+            )
+        else:
+            try:
+                _, mode = load_mode_preferences()
+                if mode:
+                    self.planner.mode = mode
+            except Exception:
+                pass
+        return self.planner
+
+    def submit_prompt(self, prompt: str, session=None) -> bool:
+        """Accept a prompt routed from the unified command bar (`@orbit <prompt>`)."""
+        prompt = prompt.strip()
+        session = session or self.session_provider()
+        if not prompt or session is None:
+            return False
+        if not self.can_accept_input:
+            self.status.setText("Orbit is busy with the current step. Wait a moment or click Stop.")
+            return False
+
+        if self.pending_action:
+            decision = pending_action_reply(prompt)
+            if decision == "approve":
+                self._append("You", prompt)
+                self.approve()
+                return True
+            if decision == "reject":
+                self._append("You", prompt)
+                self.reject_pending()
+                return True
+
+        planner = self._ensure_planner(session)
+        objective = planner.confirm_pending(prompt)
+        is_execute = objective is not None
+        task_objective = objective if is_execute else prompt
+
+        try:
+            _, mode = load_mode_preferences()
+        except ValueError as exc:
+            self._append("Orbit", str(exc))
+            return False
+        self._append("You", prompt)
+        self.dismiss()
+        self.task = AgentRun(task_objective, max_steps=mode.max_steps, mode=mode, planner=planner)
+        self.task_session = session
+        self.task_cwd = session.shell.ctx.cwd
+        self.stop_button.setEnabled(True)
+        self._start_planning(execute=is_execute)
+        return True
+
+    def _start_planning(self, execute: bool = False):
+        self.status.setText("Thinking with conversation and workspace context…")
+        self._set_pending_approval(False)
+        self._set_thinking(True)
+        self.worker = OrbitWorker(
+            self.task_session.shell,
+            self.task.objective,
+            self,
+            task=self.task,
+            execute=execute,
+            planner=self.planner,
+        )
+        self.worker.planned.connect(self._show_plan)
+        self.worker.failed.connect(self._show_failure)
+        self.worker.progress.connect(self._show_provider_progress)
+        worker = self.worker
+        worker.finished.connect(lambda: self._planning_finished(worker))
+        self.worker.start()
+
+    def _show_provider_progress(self, message):
+        if self.sender() is self.worker and self.task and not self.task.stopped:
+            self.status.setText(message)
+
+    def _planning_finished(self, worker):
+        if self.worker is worker:
+            self.worker = None
+            self._set_thinking(False)
+        worker.deleteLater()
+
+    def _show_plan(self, action):
+        if self.sender() is not None and getattr(self.sender(), "task", None) is not self.task:
+            return
+        if not self.task or self.task.stopped:
+            return
+        if self.task_session.shell.ctx.cwd != self.task_cwd:
+            self.stop_task()
+            self._append("Orbit", "The task directory changed while I was planning. Start a fresh request in the intended directory.")
+            return
+        action = self.task.accept(action)
+        self.pending_action = None
+        self.pending_snapshots = None
+        self.approve_button.setText("✓  Approve & run")
+        self._set_pending_approval(False)
+        message = action.message or (
+            "I prepared the following RiftShell command for your review."
+            if action.action == "shell"
+            else "Here is the result of my workspace analysis."
+        )
+        step_prefix = (
+            f"Step {self.task.steps}: "
+            if self.task and (self.task.steps > 1 or getattr(action, "continue_after_result", False))
+            else ""
+        )
+        if action.action == "shell" and action.command:
+            decision = self.safety.check_action(action.action, action.command)
+            if decision.requires_approval:
+                self.pending_action = action
+                self._stream(
+                    "Orbit",
+                    f"{step_prefix}{message}\n\nProposed command:\n{action.command}\n\nApproval is required because {decision.reason}",
+                )
+                self.status.setText("Review the proposed command before approving it.")
+                self._set_pending_approval(
+                    True,
+                    f"Run command:  {action.command}",
+                    f"Approval required — {decision.reason}",
+                )
+            else:
+                self._stream("Orbit", f"{step_prefix}{message}\n\nRunning in the active terminal:\n{action.command}")
+                self.status.setText("Executing in the active terminal. Output will appear there shortly.")
+                self.executing = True
+                self.action_requested.emit(action, False, None)
+        elif action.action in {"tool", "browser", "screenshot"}:
+            arg_desc = action.command or f"{action.tool} {action.tool_args}".strip()
+            decision = self.safety.check_action(action.action, arg_desc)
+            tool_label = action.tool or action.action
+            if decision.requires_approval:
+                self.pending_action = action
+                self._stream(
+                    "Orbit",
+                    f"{step_prefix}{message}\n\nProposed action: `{tool_label}` {action.tool_args or action.command}\n\nApproval is required because {decision.reason}",
+                )
+                self.status.setText("Review the proposed action before approving it.")
+                self.approve_button.setText("✓  Approve & run")
+                self._set_pending_approval(
+                    True,
+                    f"Execute action:  {tool_label} {action.command or ''}".strip(),
+                    f"Approval required — {decision.reason}",
+                )
+            else:
+                self._stream("Orbit", f"{step_prefix}{message}\n\nRunning: `{tool_label}`")
+                self.status.setText(f"Executing {tool_label}…")
+                self.executing = True
+                self.action_requested.emit(action, False, None)
+        elif action.action == "code_write":
+            session = self.task_session
+            if session is None:
+                self._stream("Orbit", "The active workspace session is no longer available.")
+                self.status.setText("Open a workspace session and try again.")
+                return
+            config_loader = _mw_attr("load_desktop_config", load_desktop_config)
+            config = self.task.planner.config if self.task and self.task.planner else config_loader()
+            self.status.setText("Generating file preview…")
+            self._preview_worker = PreviewWorker(
+                action, config, session.shell.ctx.cwd, message, self
+            )
+            self._preview_worker.result_ready.connect(self._show_preview_result)
+            preview_worker = self._preview_worker
+            preview_worker.finished.connect(lambda: self._preview_finished(preview_worker))
+            self._preview_worker.start()
+        else:
+            self.task.stop()
+            self.stop_button.setEnabled(False)
+            self._set_thinking(False)
+            if action.action != "respond":
+                message = "This action is not available in the desktop task runner. No action was executed."
+            final_message = (
+                f"Task completed: {message}"
+                if self.task and self.task.steps > 1 and not message.startswith("Task")
+                else message
+            )
+            self._stream("Orbit", final_message)
+            self.status.setText("Ready for your next @orbit question or task.")
+
+    def _preview_finished(self, worker):
+        if self._preview_worker is worker:
+            self._preview_worker = None
+            self._set_thinking(False)
+        worker.deleteLater()
+
+    def _show_preview_result(self, preview, action, message):
+        if self.sender() is not None and self.sender() is not self._preview_worker:
+            return
+        if not self.task or self.task.stopped:
+            return
+        if not preview.success:
+            self.task.stop()
+            self.stop_button.setEnabled(False)
+            self._stream("Orbit", f"{message}\n\nI could not prepare a safe file preview:\n\n{preview.output}")
+            self.status.setText("The proposed file change was blocked.")
+            return
+        paths = ", ".join(file.path for file in action.files)
+        self.pending_action = action
+        self.pending_snapshots = preview.snapshots
+        self._stream(
+            "Orbit",
+            f"{message}\n\nFiles: {paths}\n\nReview the proposed diff:\n\n```diff\n{preview.output}\n```",
+        )
+        self.status.setText("Review the diff before applying these file changes.")
+        self.approve_button.setText("✓  Approve changes")
+        self._set_pending_approval(
+            True,
+            f"Apply file changes:  {paths}",
+            "Review diff in Orbit panel · Backups created automatically",
+        )
+
+    def _show_failure(self, error: str):
+        if self.sender() is not None and getattr(self.sender(), "task", None) is not self.task:
+            return
+        if self.task and self.task.stopped:
+            return
+        if self.task:
+            self.task.stop()
+        self.stop_button.setEnabled(False)
+        self._set_thinking(False)
+        self._append("Orbit", f"Planning failed: {error}")
+        self.status.setText("Could not reach the configured AI provider.")
+
+    def _append(self, label: str, text: str):
+        self._finish_stream()
+        self.messages.append((label, text))
+        self._render_conversation()
+        self._publish_output(label, text)
+
+    def _publish_output(self, label: str, text: str):
+        if label == "Orbit" and text:
+            session = self.task_session or self.session_provider()
+            if session is not None:
+                self.output_ready.emit(session, text)
+
+    @staticmethod
+    def _escape_user_markdown(text: str) -> str:
+        """Keep user input literal while allowing Orbit replies to use Markdown."""
+        for char in "\\`*_{}[]<>":
+            text = text.replace(char, f"\\{char}")
+        return text
+
+    def _render_conversation(self):
+        rendered = getattr(self, "_last_rendered_count", 0)
+        total = len(self.messages)
+
+        if rendered == 0 or rendered > total:
+            blocks = []
+            for label, text in self.messages:
+                body = self._escape_user_markdown(text) if label == "You" else text
+                tag = "❯ **You**" if label == "You" else "◈ **Orbit**"
+                blocks.append(f"{tag}\n\n{body}")
+            self.conversation.setMarkdown("\n\n---\n\n".join(blocks))
+            self._last_rendered_count = total
+        elif total > rendered:
+            cursor = self.conversation.textCursor()
+            cursor.movePosition(QTextCursor.End)
+            for label, text in self.messages[rendered:]:
+                body = self._escape_user_markdown(text) if label == "You" else text
+                tag = "❯ **You**" if label == "You" else "◈ **Orbit**"
+                cursor.insertBlock()
+                cursor.insertMarkdown(f"---\n\n{tag}\n\n{body}")
+            self._last_rendered_count = total
+        else:
+            if total > 0:
+                blocks = []
+                for l, t in self.messages:
+                    b = self._escape_user_markdown(t) if l == "You" else t
+                    tag = "❯ **You**" if l == "You" else "◈ **Orbit**"
+                    blocks.append(f"{tag}\n\n{b}")
+                self.conversation.setMarkdown("\n\n---\n\n".join(blocks))
+
+        cursor = self.conversation.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        self.conversation.setTextCursor(cursor)
+        self.conversation.ensureCursorVisible()
+
+    def _finish_stream(self):
+        if self.stream_message_index is None:
+            return
+        if self.stream_timer.isActive():
+            self.stream_timer.stop()
+        label, _ = self.messages[self.stream_message_index]
+        self.messages[self.stream_message_index] = (label, self.stream_text)
+        self.stream_index = len(self.stream_text)
+        self.stream_message_index = None
+
+    def _stream(self, label: str, text: str, on_done=None):
+        """The provider already returned complete text: render it once, immediately."""
+        started = perf_counter()
+        self._finish_stream()
+        self.stream_timer.stop()
+        self._publish_output(label, text)
+        self.stream_text = text
+        self.stream_index = len(text)
+        self.stream_done = None
+        self.messages.append((label, text))
+        self.stream_message_index = None
+        self._render_conversation()
+        PROVIDER_RUNTIME.record("render", elapsed_seconds=perf_counter() - started, response_chars=len(text))
+        if on_done:
+            on_done()
+
+    def _stream_next_chunk(self):
+        if self.stream_index >= len(self.stream_text):
+            self.stream_timer.stop()
+            self.stream_message_index = None
+            if self.stream_done:
+                self.stream_done()
+            return
+        chunk = self.stream_text[self.stream_index:self.stream_index + 18]
+        if self.stream_message_index is not None:
+            label, current = self.messages[self.stream_message_index]
+            self.messages[self.stream_message_index] = (label, current + chunk)
+        self._render_conversation()
+        self.stream_index += len(chunk)
+
+    def approve(self):
+        if self.pending_action:
+            action = self.pending_action
+            snapshots = self.pending_snapshots
+            if self.task_session.shell.ctx.cwd != self.task_cwd:
+                self.stop_task()
+                self._append("Orbit", "The task directory changed after review. Please request a fresh proposal.")
+                return
+            self.pending_action = None
+            self.pending_snapshots = None
+            self.approve_button.setText("✓  Approve & run")
+            self._set_pending_approval(False)
+            self.executing = True
+            self.action_requested.emit(action, True, snapshots)
+            if action.action == "code_write":
+                self._append("Orbit", "Approved. Applying the reviewed file changes with backups.")
+                self.status.setText("Applying approved file changes.")
+            elif action.action in {"tool", "browser", "screenshot"}:
+                from ai.risk import classify_risk
+                from ai.risk_classifier import get_risk_classifier
+                arg_desc = action.command or f"{action.tool} {action.tool_args}".strip()
+                decision = classify_risk(action.action, arg_desc, "local")
+                if decision.session_grantable:
+                    get_risk_classifier().session_grant.grant(
+                        "tool" if not str(arg_desc).startswith("pc ") else "pc_control"
+                    )
+                self._append("Orbit", f"Approved. Executing `{action.tool or action.action}`.")
+                self.status.setText(f"Executing approved {action.tool or action.action}.")
+            else:
+                self._append("Orbit", "Approved. Executing in the active terminal; the output will appear there.")
+                self.status.setText("Executing approved command in the active terminal.")
+            return
+        self.approve_button.setText("✓  Approve & run")
+        self._set_pending_approval(False)
+
+    def reject_pending(self):
+        """User explicitly clicked No / Dismiss on a pending Orbit action."""
+        had_pending = self.pending_action is not None
+        self.dismiss()
+        if had_pending:
+            self._append("Orbit", "The proposed action was dismissed. Nothing was changed.")
+
+    def dismiss(self):
+        if self.task:
+            self.task.stop()
+        self.stop_button.setEnabled(False)
+        self.pending_action = None
+        self.pending_snapshots = None
+        self.approve_button.setText("✓  Approve & run")
+        self._set_pending_approval(False)
+        self.status.setText("Type @orbit <question> in the command bar to ask Orbit.")
+
+    def stop_task(self):
+        self.continue_timer.stop()
+        self.dismiss()
+        if self.executing and self.task_session and self.task_session.is_busy:
+            self.task_session.request_cancel()
+        self.executing = False
+        self.status.setText("Stopped. An in-flight request or approved write may finish; no further step will run.")
+        self.worker = None
+        self._preview_worker = None
+        self._set_thinking(False)
+
+    def _continue_task(self):
+        if not self.task or self.task.stopped:
+            self._set_thinking(False)
+            return
+        if self.worker and self.worker.isRunning() or self.task_session.is_busy:
+            self.continue_timer.start(50)
+            return
+        if self.task_session.shell.ctx.cwd != self.task_cwd:
+            self.stop_task()
+            self._append("Orbit", "The task directory changed before the next step. Please start a fresh request.")
+            return
+        self._start_planning()
+
+    def _observe_result(self, result, continue_after_result=True):
+        self.executing = False
+        if self.task and self.task.observe(result):
+            if not continue_after_result:
+                self.task.stop()
+                self.stop_button.setEnabled(False)
+                self._set_thinking(False)
+                return False
+            self.task_cwd = self.task_session.shell.ctx.cwd
+            self.status.setText(f"Step {self.task.steps}: reviewing the result…")
+            self.continue_timer.start(50)
+            return True
+        self.stop_button.setEnabled(False)
+        self._set_thinking(False)
+        return False
+
+    def show_execution_result(self, command: str, result):
+        continue_after_result = bool(
+            self.task
+            and self.task.pending
+            and self.task.pending.continue_after_result
+        )
+        if self._observe_result(result, continue_after_result):
+            return
+        if result.success:
+            output = str(result.output).strip()
+            if command.strip().lower() == "where" and output:
+                message = f"You are currently in the workspace directory `{output.splitlines()[-1]}`."
+            else:
+                message = f"Completed: {command}\nThe command output is now available in the active terminal."
+            self._stream("Orbit", message)
+            self.status.setText("Completed. Review the terminal output for the full result.")
+            if self.task and self.task.planner and getattr(self.task.planner, "memory", None):
+                self.task.planner.memory.add("assistant", message)
+            return
+        detail = result.output.strip().splitlines()[0] if result.output else "The command did not complete successfully."
+        self._stream("Orbit", f"The command did not complete: {command}\n{detail}\n\nSee the terminal for full details.")
+        self.status.setText("Command failed. Full diagnostics are in the terminal.")
+
+    def show_write_result(self, result):
+        self._append("Orbit", result.output)
+        if self._observe_result(result):
+            return
+        if result.success:
+            self._stream("Orbit", f"The approved file changes were applied successfully.\n\n{result.output}")
+            self.status.setText("File changes applied. Backups are available for overwritten files.")
+            return
+        self._stream("Orbit", f"The file changes were not applied.\n\n{result.output}")
+        self.status.setText("File update failed or was blocked.")

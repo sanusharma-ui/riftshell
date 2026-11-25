@@ -49,25 +49,25 @@ https://github.com/user-attachments/assets/2fa371f0-72e9-4bdb-9210-5bac7b2f9ccb
 
 ## See Orbit think
 
-Ask naturally from the Orbit panel:
+Ask Orbit directly from RiftShell's unified command bar by prefixing with `@orbit` (or short alias `@o`) — Orbit's responses appear cleanly in the dedicated output-only Orbit panel without cluttering terminal history:
 
 ```text
-Explain the structure of this project.
+@orbit Explain the structure of this project.
 ```
 
 ```text
-Read README.md and explain what this project does.
+@orbit Read README.md and explain what this project does.
 ```
 
 ```text
-Review ai/safety.py for bugs, but do not change anything.
+@o Review ai/safety.py for bugs, but do not change anything.
 ```
 
 ```text
-Review ai/safety.py, fix any real bugs, and show me the proposed changes before applying them.
+@orbit Review ai/safety.py, fix any real bugs, and show me the proposed changes before applying them.
 ```
 
-For file understanding, Orbit reads bounded workspace context privately and answers in the chat panel. It does not flood the terminal with raw content. If you explicitly want raw output, use the terminal command:
+When Orbit proposes a risky command or file edit, an interactive **Yes / No approval bar** pulses directly above the unified input bar (`Alt+Y` / `Alt+N`). Unprefixed commands run directly through RiftShell's built-in shell and PowerShell session as usual:
 
 ```text
 read README.md

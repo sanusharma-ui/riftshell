@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  test:
+    name: Test Suite (Windows)
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest
+
+      - name: Run pytest suite
+        run: python -m pytest tests -q -p no:cacheprovider
+
+  build-check:
+    name: PyInstaller Packaging Check
+    needs: test
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Prepare intent-model directory for spec bundling
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path assets/intent-model | Out-Null
+          if (-not (Test-Path assets/intent-model/README.txt)) {
+            Set-Content -Path assets/intent-model/README.txt -Value "Intent model placeholder for CI bundle verification"
+          }
+
+      - name: Verify PyInstaller build
+        run: python -m PyInstaller --noconfirm --clean RiftShell.spec

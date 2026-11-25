@@ -1,0 +1,634 @@
+"""ui/terminal/session.py - Unified single-input TerminalSession and CommandInput."""
+from __future__ import annotations
+
+from time import perf_counter
+
+from PySide6.QtCore import QStringListModel, Qt, QThread, Signal
+from PySide6.QtGui import QFont, QTextOption
+from PySide6.QtWidgets import (
+    QApplication, QCompleter, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QMessageBox, QPushButton, QStackedWidget, QTextEdit, QVBoxLayout, QWidget,
+)
+
+from ai.provider_runtime import PROVIDER_RUNTIME
+from ai.safety import SafetyPolicy
+from core.base import CommandResult
+from core.native_terminal import native_dependency_error
+from core.shell import Shell
+from ui.input_router import ORBIT_ALIASES, is_orbit_prefix, route_input
+from ui.terminal.approval_bar import OrbitApprovalBar
+from ui.terminal_output import TerminalOutput
+from ui.themes import build_stylesheet, get_theme
+from ui.widgets import HUDFrame, HeroLogoWidget, _mw_attr
+
+
+class CommandInput(QLineEdit):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.history: list[str] = []
+        self.history_index = 0
+        self.command_names: list[str] = []
+
+    def set_history(self, history: list[str]):
+        self.history = history[:]
+        self.history_index = len(self.history)
+
+    def set_completion_items(self, items: list[str]):
+        merged = {item.lower() for item in items}
+        merged.update(ORBIT_ALIASES)
+        self.command_names = sorted(merged)
+
+    def _complete_current_command(self) -> bool:
+        text = self.text()
+        if not text.strip():
+            return False
+        parts = text.split(maxsplit=1)
+        prefix = parts[0]
+        rest = f" {parts[1]}" if len(parts) > 1 else ""
+        if prefix.startswith("@"):
+            orbit_matches = [alias for alias in ORBIT_ALIASES if alias.startswith(prefix.lower())]
+            if orbit_matches:
+                chosen = orbit_matches[0]
+                completed = f"{chosen}{rest}" if rest else f"{chosen} "
+                self.setText(completed)
+                self.setCursorPosition(len(chosen) + (0 if rest else 1))
+                return True
+        matches = [name for name in self.command_names if name.startswith(prefix.lower())]
+        if not matches:
+            return False
+        self.setText(matches[0] + rest)
+        self.setCursorPosition(len(matches[0]))
+        return True
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Tab and self._complete_current_command():
+            return
+        if event.key() == Qt.Key_Up and self.history:
+            self.history_index = max(0, self.history_index - 1)
+            self.setText(self.history[self.history_index])
+            self.setCursorPosition(len(self.text()))
+            return
+        if event.key() == Qt.Key_Down and self.history:
+            self.history_index = min(len(self.history), self.history_index + 1)
+            self.setText("" if self.history_index == len(self.history) else self.history[self.history_index])
+            self.setCursorPosition(len(self.text()))
+            return
+        super().keyPressEvent(event)
+
+
+class CommandWorker(QThread):
+    result_ready = Signal(object)
+
+    def __init__(self, shell: Shell, command: str, parent=None):
+        super().__init__(parent)
+        self.shell = shell
+        self.command = command
+
+    def run(self):
+        self.shell.clear_cancel()
+        if self.isInterruptionRequested():
+            self.result_ready.emit(CommandResult(output="Command cancelled before execution.", success=False))
+            return
+        started = perf_counter()
+        try:
+            result = self.shell.execute_line(self.command)
+        except Exception as exc:
+            result = CommandResult(output=f"Command failed: {exc}", success=False)
+        PROVIDER_RUNTIME.record("execution", elapsed_seconds=perf_counter() - started, success=result.success)
+        self.result_ready.emit(result)
+
+
+class TerminalSession(QWidget):
+    session_changed = Signal()
+    history_added = Signal(str)
+    close_requested = Signal(object)
+    command_completed = Signal(str, object)
+    orbit_requested = Signal(str)
+    orbit_focus_requested = Signal()
+    orbit_decision_requested = Signal(str)
+
+    def __init__(self, shell: Shell, title: str, preferences: dict, parent=None):
+        super().__init__(parent)
+        self.shell, self.title, self.preferences = shell, title, preferences
+        self.safety = SafetyPolicy()
+        self.worker: CommandWorker | None = None
+        self.native = None
+        self._active_native = False
+        self.active_command = ""
+        self._is_hero_mode = True
+
+        self.name_label = QLabel(title)
+        self.name_label.setFont(QFont("Cascadia Code", 10, QFont.Bold))
+        self.path_label = QLabel(f"{shell.ctx.cwd}")
+        self.path_label.setObjectName("sessionPath")
+        self.state_label = QLabel("READY")
+        self.state_label.setObjectName("statusPill")
+
+        self.clear_button = QPushButton("Clear")
+        self.copy_button = QPushButton("Copy")
+        self.copy_button.setToolTip("Copy selected text, or all output")
+        self.wrap_button = QPushButton("Wrap")
+        self.wrap_button.setObjectName("wrapToggle")
+        self.wrap_button.setCheckable(True)
+        self.wrap_button.setChecked(True)
+        self.wrap_button.setToolTip("Toggle line wrap (default On)")
+        self.wrap_button.toggled.connect(self._toggle_wrap)
+
+        self.header = HUDFrame()
+        self.header.setObjectName("terminalHeader")
+        header_layout = QHBoxLayout(self.header)
+        header_layout.setContentsMargins(14, 8, 14, 8)
+        header_layout.setSpacing(10)
+        session_icon = QLabel(">_")
+        session_icon.setObjectName("promptBadge")
+        header_layout.addWidget(session_icon)
+        header_layout.addWidget(self.name_label)
+        header_layout.addWidget(self.path_label, 1)
+        header_layout.addWidget(self.clear_button)
+        header_layout.addWidget(self.copy_button)
+        header_layout.addWidget(self.wrap_button)
+        header_layout.addWidget(self.state_label)
+
+        self.console = TerminalOutput()
+        self.console.setReadOnly(True)
+        self.console.setObjectName("terminalOutput")
+        self.console.document().setMaximumBlockCount(5000)
+        self.console.setLineWrapMode(QTextEdit.WidgetWidth)
+        self.console.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        self.console.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.console_stack = QStackedWidget()
+        self.console_stack.addWidget(self.console)
+
+        self.input = CommandInput()
+        self.input.setObjectName("commandInput")
+        self.input.setPlaceholderText("Enter command, or @orbit to ask AI...")
+        self.input.set_history(shell.ctx.history)
+        names = list(ORBIT_ALIASES) + shell.registry.all_names()
+        self.input.set_completion_items(names)
+        completer = QCompleter(QStringListModel(names, self), self)
+        completer.setCaseSensitivity(Qt.CaseInsensitive)
+        completer.setFilterMode(Qt.MatchContains)
+        completer.setMaxVisibleItems(8)
+        completer.popup().setObjectName("commandSuggestions")
+        completer.popup().setUniformItemSizes(True)
+        self.legacy_completer = completer
+        self.input.setCompleter(completer)
+
+        self.orbit_chip = QLabel("◈ ORBIT")
+        self.orbit_chip.setObjectName("orbitModeChip")
+        self.orbit_chip.setVisible(False)
+
+        self.palette_inline_btn = QPushButton("Ctrl+K   ⌄")
+        self.palette_inline_btn.setObjectName("inlinePaletteBtn")
+        self.palette_inline_btn.setToolTip("Open Command Palette (Ctrl+K)")
+        self.palette_inline_btn.setCursor(Qt.PointingHandCursor)
+        self.palette_inline_btn.clicked.connect(self._open_window_palette)
+
+        input_shell = QFrame()
+        input_shell.setObjectName("commandInputShell")
+        input_shell_layout = QHBoxLayout(input_shell)
+        input_shell_layout.setContentsMargins(8, 3, 8, 3)
+        input_shell_layout.setSpacing(6)
+        input_shell_layout.addWidget(self.orbit_chip, 0, Qt.AlignVCenter)
+        input_shell_layout.addWidget(self.input, 1)
+        input_shell_layout.addWidget(self.palette_inline_btn)
+
+        self.run_button = QPushButton("Run  ↵")
+        self.run_button.setObjectName("primaryButton")
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setObjectName("stopButton")
+        self.cancel_button.setEnabled(False)
+
+        self.command_dock = HUDFrame()
+        self.command_dock.setObjectName("commandDock")
+        dock_layout = QHBoxLayout(self.command_dock)
+        dock_layout.setContentsMargins(12, 10, 12, 10)
+        dock_layout.setSpacing(10)
+        self.prompt_glyph = QLabel(">_")
+        self.prompt_glyph.setObjectName("promptBadge")
+        self.prompt_glyph.setFixedSize(40, 38)
+        self.prompt_glyph.setAlignment(Qt.AlignCenter)
+        dock_layout.addWidget(self.prompt_glyph)
+        dock_layout.addWidget(input_shell, 1)
+        dock_layout.addWidget(self.run_button)
+        dock_layout.addWidget(self.cancel_button)
+
+        # Stack holding the flashing Yes/No approval bar directly above the unified input bar
+        self.approval_bar = OrbitApprovalBar(self)
+        self.dock_container = QWidget()
+        self.dock_container.setMinimumWidth(520)
+        self.dock_container.setMaximumWidth(660)
+        dock_container_layout = QVBoxLayout(self.dock_container)
+        dock_container_layout.setContentsMargins(0, 0, 0, 0)
+        dock_container_layout.setSpacing(8)
+        dock_container_layout.addWidget(self.approval_bar)
+        dock_container_layout.addWidget(self.command_dock)
+
+        # Centered Hero Landing Container (shown until the first command is fired)
+        self.hero_container = QWidget()
+        hero_v = QVBoxLayout(self.hero_container)
+        hero_v.setContentsMargins(24, 24, 24, 36)
+        hero_v.setSpacing(8)
+        hero_v.addStretch(10)
+
+        logo_row = QHBoxLayout()
+        logo_row.addStretch(1)
+        self.hero_logo = HeroLogoWidget(self.hero_container)
+        logo_row.addWidget(self.hero_logo)
+        logo_row.addStretch(1)
+        hero_v.addLayout(logo_row)
+        hero_v.addSpacing(4)
+
+        self.hero_title = QLabel("RiftShell")
+        self.hero_title.setObjectName("heroTitle")
+        self.hero_title.setAlignment(Qt.AlignCenter)
+        hero_v.addWidget(self.hero_title)
+
+        self.hero_subtitle = QLabel("Your AI-Native Windows Shell")
+        self.hero_subtitle.setObjectName("heroSubtitle")
+        self.hero_subtitle.setAlignment(Qt.AlignCenter)
+        hero_v.addWidget(self.hero_subtitle)
+
+        hero_v.addSpacing(24)
+
+        self.hero_dock_row = QHBoxLayout()
+        self.hero_dock_row.addStretch(1)
+        self.hero_dock_row.addWidget(self.dock_container, 1)
+        self.hero_dock_row.addStretch(1)
+        hero_v.addLayout(self.hero_dock_row)
+        hero_v.addStretch(12)
+
+        # Bottom Dock Holder (populated when the first command settles the input bar to bottom)
+        self.bottom_dock_holder = QWidget()
+        self.bottom_dock_layout = QVBoxLayout(self.bottom_dock_holder)
+        self.bottom_dock_layout.setContentsMargins(0, 0, 0, 0)
+        self.bottom_dock_layout.setSpacing(0)
+
+        self.header.setVisible(False)
+        self.console_stack.setVisible(False)
+        self.bottom_dock_holder.setVisible(False)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(10)
+        layout.addWidget(self.hero_container, 1)
+        layout.addWidget(self.header)
+        layout.addWidget(self.console_stack, 1)
+        layout.addWidget(self.bottom_dock_holder)
+
+        self.input.textChanged.connect(self._on_input_text_changed)
+        self.run_button.clicked.connect(self.run_command)
+        self.input.returnPressed.connect(self.run_command)
+        self.cancel_button.clicked.connect(self.request_cancel)
+        self.clear_button.clicked.connect(self.clear_console)
+        self.copy_button.clicked.connect(self.copy_output)
+        self.apply_preferences(preferences)
+        self.append_system("Workspace terminal ready. Type help for commands, or @orbit to ask AI.")
+        dep_checker = _mw_attr("native_dependency_error", native_dependency_error)
+        dependency_error = dep_checker()
+        if not dependency_error:
+            from ui.native_session import NativeSession
+            from ui.terminal_widget import TerminalWidget
+
+            self.native_console = TerminalWidget(self)
+            self.console_stack.addWidget(self.native_console)
+            self.native = NativeSession(shell, self.native_console, self)
+            self.shell.native_context_provider = self.native.context_summary
+            self.native.changed.connect(self._native_changed)
+            self.native.completed.connect(self._native_completed)
+            self.native.failed.connect(self._native_failed)
+            self.console_stack.setCurrentWidget(self.native_console)
+            self.append_system("RiftShell ready. Built-ins and PowerShell commands share this terminal.")
+        else:
+            self.append_error(dependency_error)
+        self.input.setPlaceholderText("Enter command, or @orbit to ask AI...")
+        self._set_running(self.is_busy)
+        self.apply_preferences(preferences)
+
+    def _on_input_text_changed(self, text: str):
+        orbit_mode = is_orbit_prefix(text)
+        self.orbit_chip.setVisible(orbit_mode)
+        self.prompt_glyph.setText("◈" if orbit_mode else ">_")
+        self.run_button.setText("Ask Orbit  ↵" if orbit_mode else "Run  ↵")
+
+    def show_orbit_approval(self, headline: str, detail: str = "") -> None:
+        self._settle_to_bottom()
+        self.approval_bar.show_request(headline, detail)
+
+    def clear_orbit_approval(self) -> None:
+        self.approval_bar.clear_request()
+
+    def _open_window_palette(self):
+        win = self.window()
+        if hasattr(win, "open_palette"):
+            win.open_palette()
+
+    def _settle_to_bottom(self):
+        """Move the command input dock from the centered Hero screen to the bottom of the terminal."""
+        if not self._is_hero_mode:
+            return
+        self._is_hero_mode = False
+        self.hero_container.setVisible(False)
+        self.hero_dock_row.removeWidget(self.dock_container)
+        self.dock_container.setMinimumWidth(0)
+        self.dock_container.setMaximumWidth(16777215)
+        self.bottom_dock_layout.addWidget(self.dock_container)
+        self.header.setVisible(True)
+        self.console_stack.setVisible(True)
+        self.bottom_dock_holder.setVisible(True)
+        if self.native:
+            self.native_console._resize_screen()
+
+    @property
+    def is_busy(self) -> bool:
+        return bool(self.worker is not None and self.worker.isRunning() or self.native and self.native.busy)
+
+    def _uses_native(self, command, from_orbit=False):
+        if not self.native:
+            return False
+        name = command.split(maxsplit=1)[0].lower()
+        if name in {"run", "exec", "native"}:
+            return True
+        if from_orbit:
+            return False  # Orbit's catalog actions retain their reviewed semantics.
+        parts = self.shell.parser.parse_line(command)
+        return not parts or any(
+            self.shell.registry.get(self.shell._prepare_command(parsed).name) is None
+            for part in parts for parsed in part.pipeline.commands
+        )
+
+    def _native_changed(self):
+        if self.native.context_available:
+            self.path_label.setText(f"{self.shell.ctx.cwd}")
+        else:
+            self.path_label.setText(f"{self.native.location} (non-filesystem)")
+        self._set_running(self.is_busy)
+        if self.native.exited:
+            self.state_label.setText("EXITED")
+        elif not self.native.ready:
+            self.state_label.setText("STARTING")
+        if self.native.ready and not self.native.busy:
+            self.console_stack.setCurrentWidget(self.console)
+
+    def _native_failed(self, message):
+        self.append_error(message)
+        self.state_label.setText("ERROR")
+        if not self._active_native:
+            self.console_stack.setCurrentWidget(self.console)
+
+    def _native_completed(self, command, result):
+        self._active_native = False
+        output = self.native_console.finish_capture()
+        if output:
+            (self.append_output if result.success else self.append_error)(output)
+        elif result.output:
+            (self.append_output if result.success else self.append_error)(result.output)
+        self.console_stack.setCurrentWidget(self.console)
+        self._on_finished(result, display_output=False)
+        self._native_changed()
+
+    def shutdown(self) -> bool:
+        self.approval_bar.clear_request()
+        if not self.native:
+            return True
+        self.native.close()
+        return self.native.transport.stopped
+
+    def set_title(self, title: str):
+        self.title = title
+        self.name_label.setText(title)
+        self.session_changed.emit()
+
+    def _toggle_wrap(self, checked: bool):
+        self.console.set_wrap_mode(checked)
+
+    def apply_preferences(self, preferences: dict):
+        self.preferences = preferences
+        font_size = max(1, int(preferences.get("font_size", 11)))
+        font = QFont(preferences["font_family"], font_size)
+        font.setStyleHint(QFont.Monospace)
+        font.setFixedPitch(True)
+        family = font.family().replace(chr(34), "").replace(";", "")
+        font_css = f'font-family: "{family}"; font-size: {font.pointSize()}pt;'
+        self.legacy_completer.popup().setStyleSheet(
+            build_stylesheet(self._theme())
+            + f"QAbstractItemView#commandSuggestions {{{font_css}}}"
+        )
+        self.legacy_completer.popup().setFont(font)
+        self.console.setFont(font)
+        self.input.setFont(font)
+        self.name_label.setFont(QFont("Cascadia Code", 10, QFont.Bold))
+        if self.native:
+            self.native_console.setFont(font)
+            theme = self._theme()
+            self.native_console.set_colors(theme.text, theme.terminalBg, theme.selection, theme.accent)
+            self.native_console._resize_screen()
+
+    def _theme(self):
+        return get_theme(self.preferences["theme"])
+
+    def append_html(self, text: str, color: str, label: str = ""):
+        self.console.append_output(text, color, label, self._theme().accent)
+
+    def append_system(self, text: str):
+        self.append_html(text, self._theme().muted, "•")
+
+    def append_output(self, text: str):
+        self.append_html(text, self._theme().output)
+
+    def append_error(self, text: str):
+        self.append_html(text, self._theme().error, "!")
+
+    def append_external_command(self, command: str, result):
+        """Display a command executed by a remote control channel."""
+        self._settle_to_bottom()
+        self.append_html(f"{self.shell.prompt()}{command}", self._theme().accent_alt, "$")
+        if result.output:
+            (self.append_output if result.success else self.append_error)(result.output)
+        self.shell.ctx.history.append(command)
+        self.input.set_history(self.shell.ctx.history)
+        self.path_label.setText(f"{self.shell.ctx.cwd}")
+        self.session_changed.emit()
+
+    def clear_console(self):
+        self.console.clear()
+        if self.native:
+            self.native_console.clear()
+            self.native.transport.write("\x0c")
+        self.append_system("Console cleared.")
+
+    def copy_output(self):
+        widget = self.console_stack.currentWidget()
+        if isinstance(widget, QTextEdit) and widget.textCursor().hasSelection():
+            widget.copy()
+            self.state_label.setText("COPIED")
+            return
+        if hasattr(widget, "copy_selection") and widget.copy_selection():
+            self.state_label.setText("COPIED")
+            return
+        QApplication.clipboard().setText(widget.toPlainText())
+        self.state_label.setText("COPIED")
+
+    def _approval_decision(self, command: str):
+        if not self.preferences["confirm_risky"]:
+            return None
+        decision = self.safety.check_shell_command(command)
+        return decision if decision.requires_approval else None
+
+    def _record_orbit_history(self, raw_text: str):
+        self.shell.ctx.history.append(raw_text)
+        self.input.set_history(self.shell.ctx.history)
+        self.history_added.emit(raw_text)
+
+    def run_command(self, approval_granted: bool = False, from_orbit: bool = False):
+        raw_text = self.input.text().strip()
+        if not raw_text:
+            return False
+
+        if not from_orbit:
+            route = route_input(raw_text, orbit_pending=self.approval_bar.is_active)
+            if route.kind == "orbit_empty":
+                self._settle_to_bottom()
+                self.input.setText("@orbit ")
+                self.input.setCursorPosition(len(self.input.text()))
+                self.input.setFocus()
+                self.orbit_focus_requested.emit()
+                return True
+            if route.kind in {"orbit_approve", "orbit_reject"}:
+                self._settle_to_bottom()
+                self._record_orbit_history(raw_text)
+                self.input.clear()
+                self.input.setFocus()
+                self.orbit_decision_requested.emit(
+                    "approve" if route.kind == "orbit_approve" else "reject"
+                )
+                return True
+            if route.kind == "orbit_prompt":
+                self._settle_to_bottom()
+                self._record_orbit_history(raw_text)
+                self.append_html(f"@orbit  {route.payload}", self._theme().accent_alt, "◈")
+                self.input.clear()
+                self.input.setFocus()
+                self.orbit_requested.emit(route.payload)
+                return True
+
+        command = raw_text
+        if self.is_busy:
+            return False
+        use_native = self._uses_native(command, from_orbit)
+        if command.lower() in {"clear", "cls"} and not use_native:
+            self._settle_to_bottom()
+            self.clear_console()
+            self.input.clear()
+            self.input.setFocus()
+            return True
+        decision = None if approval_granted else (
+            self.safety.check_powershell_command(command) if use_native and self.preferences["confirm_risky"]
+            else self._approval_decision(command)
+        )
+        if decision and not decision.requires_approval:
+            decision = None
+        if decision:
+            dialog = QMessageBox(self)
+            dialog.setIcon(QMessageBox.Warning)
+            dialog.setWindowTitle("Confirm command")
+            dialog.setText(decision.reason)
+            dialog.setInformativeText(f"Command:\n{command}")
+            dialog.setStandardButtons(QMessageBox.Cancel | QMessageBox.Yes)
+            dialog.setDefaultButton(QMessageBox.Cancel)
+            if dialog.exec() != QMessageBox.Yes:
+                self.append_system("Command cancelled before execution.")
+                return False
+        self._settle_to_bottom()
+        if use_native:
+            self.console_stack.setCurrentWidget(self.native_console)
+            self.native_console._resize_screen()
+            self.native_console.start_capture()
+            if not self.native.submit(command):
+                self.native_console.finish_capture()
+                self.console_stack.setCurrentWidget(self.console)
+                self.append_error("PowerShell is unavailable. Open a new tab to restart it.")
+                return False
+            self.append_html(f"{self.shell.prompt()}{command}", self._theme().accent_alt, "$")
+            self.active_command = command
+            self._active_native = True
+            self.shell.ctx.history.append(command)
+            self.input.clear()
+            self.console_stack.setCurrentWidget(self.native_console)
+            self.native_console.setFocus()
+            self._set_running(True)
+            return True
+        self.append_html(f"{self.shell.prompt()}{command}", self._theme().accent_alt, "$")
+        self.active_command = command
+        self._set_running(True)
+        self.worker = CommandWorker(self.shell, command, self)
+        self.worker.result_ready.connect(self._on_finished)
+        self.worker.finished.connect(self._worker_finished)
+        self.worker.start()
+        return True
+
+    def request_cancel(self):
+        if self.native and self.native.busy:
+            self.native.cancel()
+            self.state_label.setText("STOPPING")
+            return
+        if self.worker:
+            self.worker.requestInterruption()
+            self.shell.request_cancel()
+            self.cancel_button.setEnabled(False)
+            self.append_system("Stop requested. Native processes stop immediately; other commands finish their current safe step.")
+
+    def _worker_finished(self):
+        self._set_running(False)
+
+    def _on_finished(self, result, display_output=True):
+        if display_output and result.output:
+            (self.append_output if result.success else self.append_error)(result.output)
+        if result.actions.get("theme"):
+            self.window().apply_theme(str(result.actions["theme"]))
+        if result.actions.get("update"):
+            if hasattr(self.window(), "update_controller"):
+                self.window().update_controller.check(silent=False)
+        self.path_label.setText(f"{self.shell.ctx.cwd}")
+        self.input.set_history(self.shell.ctx.history)
+        if self.shell.ctx.history:
+            self.history_added.emit(self.shell.ctx.history[-1])
+        self.input.clear()
+        self.session_changed.emit()
+        self.command_completed.emit(self.active_command, result)
+        self.active_command = ""
+        if result.exit_shell:
+            self.close_requested.emit(self)
+
+    def _set_running(self, running: bool):
+        was_running = not self.input.isEnabled()
+        focus = QApplication.focusWidget()
+        self.input.setEnabled(not running)
+        self.run_button.setEnabled(not running)
+        self.clear_button.setEnabled(not running)
+        self.cancel_button.setEnabled(running)
+        self.state_label.setText("RUNNING" if running else "READY")
+        if was_running and not running and focus is not None and self.isAncestorOf(focus):
+            self.input.setFocus(Qt.OtherFocusReason)
+        self.session_changed.emit()
+
+    def can_close(self) -> bool:
+        if self.native and self.native.busy:
+            if QMessageBox.question(
+                self,
+                "Close terminal",
+                "Close this terminal and terminate its shell and running processes?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return False
+            self.native.close()
+            return True
+        if not self.is_busy:
+            return True
+        QMessageBox.warning(
+            self,
+            "Command still running",
+            "Request stop, then wait for the command to finish before closing this session.",
+        )
+        return False
