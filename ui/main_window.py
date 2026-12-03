@@ -989,14 +989,19 @@ class MainWindow(QMainWindow):
                     w.deleteLater()
                     from ai.audit import audit_action
                     from ai.risk import classify_risk
+                    task_taint = getattr(self.orbit.task, "taint", None) if self.orbit.task else None
+                    is_tainted = bool(task_taint and task_taint.is_tainted)
                     arg_desc = act.command or f"{act.tool} {act.tool_args}".strip()
-                    tier = classify_risk(act.action, arg_desc, "local").tier
+                    tier = classify_risk(act.action, arg_desc, "local", taint=task_taint).tier
                     audit_action(
                         "local",
                         None,
                         f"{act.action}:{getattr(act, 'tool', '')}",
                         tier,
                         "success" if res.success else "failed",
+                        success=bool(res.success),
+                        args=arg_desc,
+                        tainted=is_tainted,
                     )
                     self.orbit.show_execution_result(act.command or getattr(act, "tool", act.action), res)
 
@@ -1035,6 +1040,22 @@ class MainWindow(QMainWindow):
         if self._orbit_execution != (session, command):
             return
         self._orbit_execution = None
+        from ai.audit import audit_action
+        from ai.risk import classify_risk
+
+        task_taint = getattr(self.orbit.task, "taint", None) if self.orbit.task else None
+        is_tainted = bool(task_taint and task_taint.is_tainted)
+        tier = classify_risk("shell", command, "local", taint=task_taint).tier
+        audit_action(
+            "local",
+            None,
+            "shell",
+            tier,
+            "success" if getattr(result, "success", False) else "failed",
+            success=bool(getattr(result, "success", False)),
+            args=command,
+            tainted=is_tainted,
+        )
         self.orbit.show_execution_result(command, result)
 
     def closeEvent(self, event):

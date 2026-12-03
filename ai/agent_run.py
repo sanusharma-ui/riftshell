@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
 
 from ai.actions import AgentAction
 from ai.modes import OrbitMode
+from ai.security.taint import TaintTracker
 
 
 @dataclass
@@ -19,7 +20,16 @@ class AgentRun:
     pending: AgentAction | None = None
     stopped: bool = False
     steps: int = 0
+    taint: TaintTracker = field(default_factory=TaintTracker)
     _seen: set[str] = field(default_factory=set)
+
+    def sync_planner_taint(self) -> None:
+        """Merge any taint events recorded during planner workspace inspection."""
+        planner_taint = getattr(self.planner, "taint", None)
+        if isinstance(planner_taint, TaintTracker) and planner_taint.is_tainted:
+            for ev in planner_taint.events:
+                if ev not in self.taint.events:
+                    self.taint.mark(ev.level, ev.source, ev.detail, ev.markers)
 
     def accept(self, action: AgentAction) -> AgentAction:
         if self.stopped:
@@ -43,12 +53,15 @@ class AgentRun:
         if self.stopped or self.pending is None:
             return False
         action, self.pending = self.pending, None
+        output_text = str(result.output)[-6000:]
+        cmd_or_tool = action.command or f"{action.tool} {action.tool_args}".strip()
+        self.taint.observe_action_output(action.action, cmd_or_tool, output_text)
         self.observations.append({
             "action": action.action,
             "command": action.command,
             "paths": [f.path for f in action.files],
             "success": bool(result.success),
-            "output": str(result.output)[-6000:],
+            "output": output_text,
         })
         return True
 

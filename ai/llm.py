@@ -308,6 +308,8 @@ class AgentPlanner:
         )
         self._pending_request = None
         self._execute_mode = False
+        from ai.security.taint import TaintTracker
+        self.taint = TaintTracker()
 
     def _ensure_provider(self, provider: str) -> None:
         if provider == "gemini" and self._gemini_key and self._gemini is None and not self._gemini_setup_error:
@@ -360,6 +362,8 @@ class AgentPlanner:
         self._truncated_files.clear()
         self._inspection_passes = 0
         self._incomplete_context = False
+        if hasattr(self, "taint"):
+            self.taint.reset()
         self._task_origin_dir = self.current_dir_provider() if self.current_dir_provider else self.config.workspace_root
         user_words = user_text.strip().split()
         first_word = user_words[0].lower() if user_words else ""
@@ -719,6 +723,9 @@ class AgentPlanner:
         )
         self._inspected_files.update(str(self._resolve_workspace_path(path, self.config.workspace_root)) for path in inspection.files)
         self._truncated_files.update(inspection.truncated_files)
+        if hasattr(self, "taint") and inspection.content:
+            label = ", ".join(inspection.files[:3]) or "workspace"
+            self.taint.observe_workspace_text(label, inspection.content)
         if self._truncated_files and self._requests_file_write(user_text):
             return AgentAction("respond", "Some inspected files exceeded the selected context budget. No edit was prepared from partial file content. Narrow the task or increase the per-file and prompt limits in Orbit modes.")
         has_context = bool(inspection.files) or "### Directory structure:" in inspection.content

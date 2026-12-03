@@ -4,6 +4,11 @@ import re
 from dataclasses import dataclass
 from pathlib import PurePath
 
+from ai.security.ast_policy import (
+    action_has_external_or_mutating_effect,
+    format_taint_escalation_reason,
+)
+from ai.security.taint import TaintTracker
 from core.parser import CommandParser
 
 
@@ -73,30 +78,56 @@ class SafetyPolicy:
     def __init__(self) -> None:
         self.parser = CommandParser()
 
-    def check_action(self, action: str, command: str = "") -> SafetyDecision:
+    def check_action(
+        self,
+        action: str,
+        command: str = "",
+        *,
+        taint: TaintTracker | None = None,
+        from_untrusted: bool = False,
+    ) -> SafetyDecision:
         action = action.lower().strip()
         if action == "code_write":
-            return self._approval(
-                "AI-generated file changes need review before they are applied.",
-                level="high",
-            )
+            reason = "AI-generated file changes need review before they are applied."
+            if (taint and taint.is_tainted) or from_untrusted:
+                reason = format_taint_escalation_reason(
+                    reason, from_untrusted=from_untrusted, taint=taint
+                )
+            return self._approval(reason, level="critical" if (taint and taint.is_tainted) else "high")
         if action == "screenshot":
-            # The planner only emits this action for an explicit screenshot
-            # request, so a second confirmation would add needless friction.
+            if (taint and taint.is_tainted) or from_untrusted:
+                return self._approval(
+                    format_taint_escalation_reason(
+                        "Screenshot requested during a tainted session.",
+                        from_untrusted=from_untrusted,
+                        taint=taint,
+                    ),
+                    level="critical",
+                )
             return SafetyDecision(False, "Explicit screenshot request.", "low")
-        if action == "tool":
+        if action in {"tool", "browser"}:
             from ai.risk_classifier import classify_risk
-            decision = classify_risk("tool", command, source="local")
-            level = "low" if decision.tier == 0 else "medium" if decision.tier == 1 else "critical"
-            return SafetyDecision(decision.requires_approval, decision.reason, level)
-        if action == "browser":
-            from ai.risk_classifier import classify_risk
-            decision = classify_risk("browser", command, source="local")
+
+            decision = classify_risk(
+                action, command, source="local", from_untrusted=from_untrusted, taint=taint
+            )
             level = "low" if decision.tier == 0 else "medium" if decision.tier == 1 else "critical"
             return SafetyDecision(decision.requires_approval, decision.reason, level)
         if action != "shell":
             return SafetyDecision(False, "Conversational response.", "low")
-        return self.check_shell_command(command)
+
+        base = self.check_shell_command(command)
+        if not base.requires_approval and ((taint and taint.is_tainted) or from_untrusted):
+            if from_untrusted or action_has_external_or_mutating_effect(
+                "shell", command, 0, base.level
+            ):
+                return self._approval(
+                    format_taint_escalation_reason(
+                        base.reason, from_untrusted=from_untrusted, taint=taint
+                    ),
+                    level="critical",
+                )
+        return base
 
     def check_shell_command(self, command: str) -> SafetyDecision:
         raw = command.strip()

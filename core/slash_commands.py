@@ -100,8 +100,8 @@ SLASH_SPECS: tuple[SlashCommandSpec, ...] = (
     SlashCommandSpec(
         name="audit",
         aliases=(),
-        summary="Inspect recent security & execution audit records.",
-        usage="/audit [count]",
+        summary="Inspect and cryptographically verify the SHA-256 hash-chained security audit log.",
+        usage="/audit [verify | <count>]",
         category="Security & Checkpoints",
     ),
     SlashCommandSpec(
@@ -417,10 +417,18 @@ class SlashCommandRouter:
 
         audit_path = Path.home() / ".riftshell" / "audit.jsonl"
         audit_entries = 0
+        audit_chain_status = "empty"
         try:
             if audit_path.is_file():
-                with audit_path.open("r", encoding="utf-8", errors="replace") as handle:
-                    audit_entries = sum(1 for line in handle if line.strip())
+                from ai.audit import verify_audit_chain
+
+                report = verify_audit_chain(audit_path)
+                audit_entries = report.total_entries
+                if report.valid:
+                    audit_chain_status = f"VERIFIED ({report.chained_entries} chained)"
+                else:
+                    audit_chain_status = f"TAMPERED at line {report.error_line}"
+                    issues.append(f"Audit log integrity check failed at line {report.error_line}: {report.error_reason}")
         except OSError:
             pass
 
@@ -437,7 +445,7 @@ class SlashCommandRouter:
             f"  Active UI & Mode : theme={ctx.current_theme} · orbit_mode={ctx.current_mode}",
             f"  Security Boundary: {access_mode}",
             f"  Workspace Root   : {ctx.workspace_root}",
-            f"  Safety Artifacts : {checkpoint_count} backup transaction(s) · {audit_entries} audit log event(s)",
+            f"  Safety Artifacts : {checkpoint_count} backup transaction(s) · {audit_entries} audit event(s) [{audit_chain_status}]",
         ]
         if issues:
             lines.append("")
@@ -500,14 +508,43 @@ class SlashCommandRouter:
         return SlashOutcome(output="\n".join(lines))
 
     def _handle_audit(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
+        from ai.audit import verify_audit_chain
+
+        audit_path = Path.home() / ".riftshell" / "audit.jsonl"
+        if args and args[0].lower() == "verify":
+            report = verify_audit_chain(audit_path)
+            if report.valid:
+                return SlashOutcome(
+                    output=(
+                        "Audit Chain Cryptographic Verification  [VERIFIED ✓]\n"
+                        "----------------------------------------------------\n"
+                        f"  Log File        : {audit_path}\n"
+                        f"  Total Entries   : {report.total_entries}\n"
+                        f"  SHA-256 Chained : {report.chained_entries}\n"
+                        f"  Legacy Entries  : {report.legacy_entries}\n"
+                        f"  Head Digest     : {report.head_hash}"
+                    ),
+                    success=True,
+                )
+            return SlashOutcome(
+                output=(
+                    "Audit Chain Cryptographic Verification  [TAMPER DETECTED ✗]\n"
+                    "-----------------------------------------------------------\n"
+                    f"  Log File        : {audit_path}\n"
+                    f"  Failed Line     : {report.error_line}\n"
+                    f"  Reason          : {report.error_reason}\n"
+                    f"  Verified Prefix : {report.chained_entries} chained entry(s)"
+                ),
+                success=False,
+            )
+
         limit = 15
         if args:
             try:
                 limit = max(1, min(100, int(args[0])))
             except ValueError:
-                return SlashOutcome(output="Usage: /audit [count] (1-100)", success=False)
+                return SlashOutcome(output="Usage: /audit [verify | <count>] (1-100)", success=False)
 
-        audit_path = Path.home() / ".riftshell" / "audit.jsonl"
         try:
             if not audit_path.is_file():
                 return SlashOutcome(output=f"No audit events recorded yet ({audit_path}).")
@@ -523,7 +560,12 @@ class SlashCommandRouter:
         if not recent:
             return SlashOutcome(output="Audit log is currently empty.")
 
-        lines = [f"Security & Execution Audit Log (latest {len(recent)} of {len(raw_lines)} entries):", ""]
+        chain_report = verify_audit_chain(audit_path)
+        chain_badge = "CHAIN VERIFIED ✓" if chain_report.valid else f"TAMPERED AT LINE {chain_report.error_line} ✗"
+        lines = [
+            f"Security & Execution Audit Log [{chain_badge}] (latest {len(recent)} of {len(raw_lines)}):",
+            "",
+        ]
         for raw in recent:
             try:
                 item = json.loads(raw)
@@ -532,10 +574,13 @@ class SlashCommandRouter:
                 tier = item.get("tier", "?")
                 act = str(item.get("action", ""))
                 res = str(item.get("result", ""))
-                lines.append(f"  {ts}  [{src:<8} | tier {tier}]  {act} -> {res}")
+                taint_flag = " !TAINT" if item.get("tainted") else ""
+                digest = str(item.get("entry_hash", ""))
+                hash_tag = f" #{digest[:8]}" if len(digest) >= 8 else ""
+                lines.append(f"  {ts}  [{src:<8} | tier {tier}{taint_flag}]{hash_tag}  {act} -> {res}")
             except json.JSONDecodeError:
                 lines.append(f"  [malformed entry] {raw[:80]}")
-        return SlashOutcome(output="\n".join(lines))
+        return SlashOutcome(output="\n".join(lines), success=chain_report.valid)
 
     def _list_backup_transactions(self, workspace_root: Path) -> list[tuple[str, int]]:
         backups_dir = workspace_root / ".ai_backups"

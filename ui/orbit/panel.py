@@ -12,8 +12,16 @@ from time import perf_counter
 from PySide6.QtCore import QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox,
-    QPushButton, QTextEdit, QVBoxLayout, QWidget,
+    QComboBox,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
 )
 
 from ai.agent_run import AgentRun
@@ -371,6 +379,9 @@ class OrbitPanel(QFrame):
             self._append("Orbit", "The task directory changed while I was planning. Start a fresh request in the intended directory.")
             return
         action = self.task.accept(action)
+        if hasattr(self.task, "sync_planner_taint"):
+            self.task.sync_planner_taint()
+        active_taint = getattr(self.task, "taint", None)
         self.pending_action = None
         self.pending_snapshots = None
         self.approve_button.setText("✓  Approve & run")
@@ -386,7 +397,7 @@ class OrbitPanel(QFrame):
             else ""
         )
         if action.action == "shell" and action.command:
-            decision = self.safety.check_action(action.action, action.command)
+            decision = self.safety.check_action(action.action, action.command, taint=active_taint)
             if decision.requires_approval:
                 self.pending_action = action
                 self._stream(
@@ -406,7 +417,7 @@ class OrbitPanel(QFrame):
                 self.action_requested.emit(action, False, None)
         elif action.action in {"tool", "browser", "screenshot"}:
             arg_desc = action.command or f"{action.tool} {action.tool_args}".strip()
-            decision = self.safety.check_action(action.action, arg_desc)
+            decision = self.safety.check_action(action.action, arg_desc, taint=active_taint)
             tool_label = action.tool or action.action
             if decision.requires_approval:
                 self.pending_action = action
@@ -543,9 +554,9 @@ class OrbitPanel(QFrame):
         else:
             if total > 0:
                 blocks = []
-                for l, t in self.messages:
-                    b = self._escape_user_markdown(t) if l == "You" else t
-                    tag = "❯ **You**" if l == "You" else "◈ **Orbit**"
+                for lbl, txt in self.messages:
+                    b = self._escape_user_markdown(txt) if lbl == "You" else txt
+                    tag = "❯ **You**" if lbl == "You" else "◈ **Orbit**"
                     blocks.append(f"{tag}\n\n{b}")
                 self.conversation.setMarkdown("\n\n---\n\n".join(blocks))
 
@@ -614,9 +625,10 @@ class OrbitPanel(QFrame):
             elif action.action in {"tool", "browser", "screenshot"}:
                 from ai.risk import classify_risk
                 from ai.risk_classifier import get_risk_classifier
+                active_taint = getattr(self.task, "taint", None) if self.task else None
                 arg_desc = action.command or f"{action.tool} {action.tool_args}".strip()
-                decision = classify_risk(action.action, arg_desc, "local")
-                if decision.session_grantable:
+                decision = classify_risk(action.action, arg_desc, "local", taint=active_taint)
+                if decision.session_grantable and not (active_taint and active_taint.is_tainted):
                     get_risk_classifier().session_grant.grant(
                         "tool" if not str(arg_desc).startswith("pc ") else "pc_control"
                     )
