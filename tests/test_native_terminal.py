@@ -449,7 +449,6 @@ class TerminalSurfaceTests(unittest.TestCase):
         from core.shell import Shell
         from core.base import CommandResult
         from ui.main_window import TerminalSession
-        from PySide6.QtCore import QEventLoop, QTimer
         preferences = dict(font_family="Consolas", font_size=11, theme="vscode-dark-plus", confirm_risky=False)
         with patch("ui.main_window.native_dependency_error", return_value=""), patch("ui.native_session.NativeTerminal", FakeTransport):
             session = TerminalSession(Shell(), "Test", preferences)
@@ -457,23 +456,33 @@ class TerminalSurfaceTests(unittest.TestCase):
             session.native_console.screen.resize(lines=24, columns=100)
             session.native._prompt(dict(sequence=1, exit_code=0, cwd=str(session.shell.ctx.cwd), filesystem=True))
             self.assertFalse(hasattr(session, "mode"))
-            for command in ("files", "read README.md", "files | filter .py", "where; now", "theme", "cd .."):
-                self.assertFalse(session._uses_native(command), command)
-            for command in ("python --version", "npm --version", "Get-ChildItem | Select-Object -First 2", "$x = 42", "& 'python' --version", "run git status"):
+            for command in (
+                "ls",
+                "dir /b",
+                "cd ..",
+                "python --version",
+                "npm --version",
+                "Get-ChildItem | Select-Object -First 2",
+                "$x = 42",
+                "& 'python' --version",
+                "run git status",
+            ):
                 self.assertTrue(session._uses_native(command), command)
-            session.shell.ctx.aliases["listing"] = "files"
-            self.assertFalse(session._uses_native("listing"))
-            session.shell.registry.register(SimpleNamespace(name="customplugin", aliases=[], execute=lambda ctx, args: CommandResult("plugin result")))
-            self.assertFalse(session._uses_native("customplugin"))
+            # Orbit's reviewed catalog actions stay stable until Step 3 tool migration
             self.assertFalse(session._uses_native("files", from_orbit=True))
             self.assertTrue(session._uses_native("run git status", from_orbit=True))
-            session.input.setText("customplugin")
+            with session.shell.registry.plugin_scope("test-plugin"):
+                session.shell.registry.register(
+                    SimpleNamespace(
+                        name="customplugin",
+                        aliases=[],
+                        description="Test plugin",
+                        usage="customplugin",
+                        execute=lambda ctx, args: CommandResult("plugin result"),
+                    )
+                )
+            session.input.setText("/plugin customplugin")
             self.assertTrue(session.run_command())
-            loop = QEventLoop()
-            session.worker.finished.connect(loop.quit)
-            QTimer.singleShot(3000, loop.quit)
-            loop.exec()
-            self.assertFalse(session.worker.isRunning())
             while session.native_console.output_pending:
                 session.native_console._drain_messages()
             self.assertIn("plugin result", session.console.toPlainText())

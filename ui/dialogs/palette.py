@@ -3,10 +3,17 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QVBoxLayout,
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QVBoxLayout,
 )
 
 from core.shell import Shell
+from core.slash_commands import slash_palette_entries
 from ui.input_router import fuzzy_score
 
 
@@ -28,7 +35,7 @@ class CommandPalette(QDialog):
         header_row.addWidget(hint)
 
         self.query = QLineEdit()
-        self.query.setPlaceholderText("Type a command name, @orbit, workspace action, or plugin keyword…")
+        self.query.setPlaceholderText("Type /health, /fix, @orbit, workspace action, or plugin keyword…")
         self.list = QListWidget()
         self.list.setWordWrap(True)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -40,6 +47,7 @@ class CommandPalette(QDialog):
         layout.addWidget(self.list, 1)
         self._entries: list[tuple[str, str, str]] = [
             ("command", "@orbit", "@orbit <question> — Send a prompt directly to Orbit AI Copilot (alias: @o)"),
+            *slash_palette_entries(),
             ("action", "New terminal session", "Create a workspace session"),
             ("action", "Open settings", "Theme, font and safety preferences"),
             ("action", "Toggle Orbit", "Show or hide the Orbit AI output panel"),
@@ -47,8 +55,9 @@ class CommandPalette(QDialog):
             ("action", "Check for updates", "Check for a newer RiftShell release"),
         ]
         self._entries.extend(
-            ("command", meta.name, f"{meta.usage} — {meta.description}")
+            ("command", f"/plugin {meta.name}", f"{meta.usage} — {meta.description} (plugin: {meta.plugin})")
             for meta in shell.registry.list_metadata()
+            if meta.source == "plugin"
         )
         self.query.textChanged.connect(self._refresh)
         self.query.returnPressed.connect(self._choose_current)
@@ -64,7 +73,14 @@ class CommandPalette(QDialog):
                 ranked.append((score, kind, name, detail))
         self.list.clear()
         for _, kind, name, detail in sorted(ranked, key=lambda item: (item[0], item[2]))[:70]:
-            badge = "◈ ACTION" if kind == "action" else ("◈ ORBIT" if name.startswith("@") else "❯ CMD")
+            if kind == "action":
+                badge = "◈ ACTION"
+            elif name.startswith("@"):
+                badge = "◈ ORBIT"
+            elif name.startswith("/"):
+                badge = "/ SYSTEM"
+            else:
+                badge = "❯ CMD"
             item = QListWidgetItem(f"{badge}   {name}\n        {detail}")
             item.setData(Qt.UserRole, (kind, name))
             self.list.addItem(item)

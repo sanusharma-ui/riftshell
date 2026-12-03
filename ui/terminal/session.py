@@ -1,13 +1,25 @@
 """ui/terminal/session.py - Unified single-input TerminalSession and CommandInput."""
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from time import perf_counter
 
-from PySide6.QtCore import QStringListModel, Qt, QThread, Signal
+from PySide6.QtCore import QSettings, QStringListModel, Qt, QThread, Signal
 from PySide6.QtGui import QFont, QTextOption
 from PySide6.QtWidgets import (
-    QApplication, QCompleter, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QStackedWidget, QTextEdit, QVBoxLayout, QWidget,
+    QApplication,
+    QCompleter,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QStackedWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
 )
 
 from ai.provider_runtime import PROVIDER_RUNTIME
@@ -15,11 +27,12 @@ from ai.safety import SafetyPolicy
 from core.base import CommandResult
 from core.native_terminal import native_dependency_error
 from core.shell import Shell
-from ui.input_router import ORBIT_ALIASES, is_orbit_prefix, route_input
+from core.slash_commands import SLASH_ROUTER, SlashContext, slash_completion_names
+from ui.input_router import ORBIT_ALIASES, is_orbit_prefix, is_slash_prefix, route_input
 from ui.terminal.approval_bar import OrbitApprovalBar
 from ui.terminal_output import TerminalOutput
 from ui.themes import build_stylesheet, get_theme
-from ui.widgets import HUDFrame, HeroLogoWidget, _mw_attr
+from ui.widgets import HeroLogoWidget, HUDFrame, _mw_attr
 
 
 class CommandInput(QLineEdit):
@@ -28,6 +41,7 @@ class CommandInput(QLineEdit):
         self.history: list[str] = []
         self.history_index = 0
         self.command_names: list[str] = []
+        self.slash_names: list[str] = list(slash_completion_names())
 
     def set_history(self, history: list[str]):
         self.history = history[:]
@@ -36,6 +50,7 @@ class CommandInput(QLineEdit):
     def set_completion_items(self, items: list[str]):
         merged = {item.lower() for item in items}
         merged.update(ORBIT_ALIASES)
+        merged.update(self.slash_names)
         self.command_names = sorted(merged)
 
     def _complete_current_command(self) -> bool:
@@ -52,6 +67,13 @@ class CommandInput(QLineEdit):
                 completed = f"{chosen}{rest}" if rest else f"{chosen} "
                 self.setText(completed)
                 self.setCursorPosition(len(chosen) + (0 if rest else 1))
+                return True
+        if prefix.startswith("/"):
+            slash_matches = [cmd for cmd in self.slash_names if cmd.startswith(prefix.lower())]
+            if slash_matches:
+                chosen = slash_matches[0]
+                self.setText(chosen + rest)
+                self.setCursorPosition(len(chosen))
                 return True
         matches = [name for name in self.command_names if name.startswith(prefix.lower())]
         if not matches:
@@ -115,6 +137,9 @@ class TerminalSession(QWidget):
         self.native = None
         self._active_native = False
         self.active_command = ""
+        self.last_command = ""
+        self.last_exit_code: int | None = None
+        self.last_duration_ms: float | None = None
         self._is_hero_mode = True
 
         self.name_label = QLabel(title)
@@ -161,9 +186,9 @@ class TerminalSession(QWidget):
 
         self.input = CommandInput()
         self.input.setObjectName("commandInput")
-        self.input.setPlaceholderText("Enter command, or @orbit to ask AI...")
+        self.input.setPlaceholderText("Enter command, /help for system tools, or @orbit to ask AI...")
         self.input.set_history(shell.ctx.history)
-        names = list(ORBIT_ALIASES) + shell.registry.all_names()
+        names = list(ORBIT_ALIASES) + list(slash_completion_names()) + shell.registry.all_names()
         self.input.set_completion_items(names)
         completer = QCompleter(QStringListModel(names, self), self)
         completer.setCaseSensitivity(Qt.CaseInsensitive)
@@ -283,7 +308,7 @@ class TerminalSession(QWidget):
         self.clear_button.clicked.connect(self.clear_console)
         self.copy_button.clicked.connect(self.copy_output)
         self.apply_preferences(preferences)
-        self.append_system("Workspace terminal ready. Type help for commands, or @orbit to ask AI.")
+        self.append_system("Workspace terminal ready. Type /help for system tools, or @orbit to ask AI.")
         dep_checker = _mw_attr("native_dependency_error", native_dependency_error)
         dependency_error = dep_checker()
         if not dependency_error:
@@ -298,18 +323,33 @@ class TerminalSession(QWidget):
             self.native.completed.connect(self._native_completed)
             self.native.failed.connect(self._native_failed)
             self.console_stack.setCurrentWidget(self.native_console)
-            self.append_system("RiftShell ready. Built-ins and PowerShell commands share this terminal.")
+            clean_names = sorted(set(ORBIT_ALIASES) | set(slash_completion_names()))
+            self.input.set_completion_items(clean_names)
+            self.legacy_completer.setModel(QStringListModel(clean_names, self))
+            self.append_system("RiftShell ready. Native shell, /slash system tools, and @orbit AI share this terminal.")
         else:
             self.append_error(dependency_error)
-        self.input.setPlaceholderText("Enter command, or @orbit to ask AI...")
+        self.input.setPlaceholderText("Enter command, /help for system tools, or @orbit to ask AI...")
         self._set_running(self.is_busy)
         self.apply_preferences(preferences)
 
     def _on_input_text_changed(self, text: str):
         orbit_mode = is_orbit_prefix(text)
-        self.orbit_chip.setVisible(orbit_mode)
-        self.prompt_glyph.setText("◈" if orbit_mode else ">_")
-        self.run_button.setText("Ask Orbit  ↵" if orbit_mode else "Run  ↵")
+        slash_mode = not orbit_mode and is_slash_prefix(text)
+        if orbit_mode:
+            self.orbit_chip.setText("◈ ORBIT")
+            self.orbit_chip.setVisible(True)
+            self.prompt_glyph.setText("◈")
+            self.run_button.setText("Ask Orbit  ↵")
+        elif slash_mode:
+            self.orbit_chip.setText("/ SYSTEM")
+            self.orbit_chip.setVisible(True)
+            self.prompt_glyph.setText("/")
+            self.run_button.setText("Run /cmd  ↵")
+        else:
+            self.orbit_chip.setVisible(False)
+            self.prompt_glyph.setText(">_")
+            self.run_button.setText("Run  ↵")
 
     def show_orbit_approval(self, headline: str, detail: str = "") -> None:
         self._settle_to_bottom()
@@ -350,12 +390,8 @@ class TerminalSession(QWidget):
         if name in {"run", "exec", "native"}:
             return True
         if from_orbit:
-            return False  # Orbit's catalog actions retain their reviewed semantics.
-        parts = self.shell.parser.parse_line(command)
-        return not parts or any(
-            self.shell.registry.get(self.shell._prepare_command(parsed).name) is None
-            for part in parts for parsed in part.pipeline.commands
-        )
+            return False  # Orbit's catalog actions retain their reviewed semantics until Step 3.
+        return True
 
     def _native_changed(self):
         if self.native.context_available:
@@ -480,6 +516,84 @@ class TerminalSession(QWidget):
         self.input.set_history(self.shell.ctx.history)
         self.history_added.emit(raw_text)
 
+    def _build_slash_context(self) -> SlashContext:
+        raw_ws = self.preferences.get("workspace_root")
+        ws_root = (
+            Path(str(raw_ws)).expanduser().resolve(strict=False)
+            if raw_ws
+            else (self.shell.ctx.workspace_root or self.shell.ctx.cwd)
+        )
+        plugin_by_name: dict[str, list[str]] = {}
+        plugin_cmds: set[str] = set()
+        builtin_names = {
+            meta.name for meta in self.shell.registry.list_metadata() if meta.source != "plugin"
+        }
+        for meta in self.shell.registry.list_metadata():
+            if meta.source == "plugin":
+                plugin_cmds.add(meta.name)
+                plugin_cmds.update(meta.aliases)
+                if meta.plugin:
+                    plugin_by_name.setdefault(meta.plugin, []).append(meta.name)
+        # Also detect dynamically registered test/runtime commands not in core built-ins
+        for cmd_name in self.shell.registry.all_names():
+            meta = self.shell.registry.metadata_for(cmd_name)
+            if meta is None or (meta.source == "plugin"):
+                plugin_cmds.add(cmd_name.lower())
+            elif meta.name not in builtin_names:
+                plugin_cmds.add(cmd_name.lower())
+
+        return SlashContext(
+            cwd=self.shell.ctx.cwd,
+            workspace_root=ws_root,
+            allow_outside_workspace=bool(self.preferences.get("allow_outside_workspace", False)),
+            history=list(self.shell.ctx.history),
+            last_command=self.last_command,
+            last_output=self.shell.ctx.last_output,
+            last_exit_code=self.last_exit_code,
+            last_duration_ms=self.last_duration_ms,
+            native_available=bool(self.native and not self.native.exited),
+            native_ready=bool(self.native and self.native.ready and not self.native.exited),
+            native_shell_name=self.native.transport.shell_name if self.native else "PowerShell",
+            virtual_env=(
+                self.native.virtual_env if self.native else os.environ.get("VIRTUAL_ENV", "")
+            ),
+            current_theme=str(self.preferences.get("theme", "ember-grove")),
+            plugins_report=self.shell.ctx.plugins,
+            shell_executor=self.shell.execute_line,
+            plugin_commands_by_plugin={k: tuple(v) for k, v in plugin_by_name.items()},
+            plugin_command_names=plugin_cmds,
+        )
+
+    def _run_slash_command(self, raw_text: str) -> bool:
+        self._settle_to_bottom()
+        self._record_orbit_history(raw_text)
+        self.input.clear()
+        self.input.setFocus()
+        outcome = SLASH_ROUTER.execute(raw_text, self._build_slash_context())
+        if outcome.clear_console:
+            self.clear_console()
+            return True
+        self.append_html(raw_text, self._theme().accent_alt, "/")
+        if outcome.output:
+            (self.append_output if outcome.success else self.append_error)(outcome.output)
+        win = self.window()
+        if outcome.switch_theme:
+            self.preferences["theme"] = outcome.switch_theme
+            if hasattr(win, "apply_theme"):
+                win.apply_theme(outcome.switch_theme)
+        if outcome.switch_mode:
+            settings = QSettings("RiftShell", "RiftShell")
+            settings.setValue("ai/mode", outcome.switch_mode)
+            settings.sync()
+            if hasattr(win, "orbit") and hasattr(win.orbit, "_reload_modes"):
+                win.orbit._reload_modes()
+        if outcome.check_updates and hasattr(win, "update_controller"):
+            win.update_controller.check(silent=False)
+        if outcome.orbit_prompt:
+            self.orbit_requested.emit(outcome.orbit_prompt)
+        self.session_changed.emit()
+        return True
+
     def run_command(self, approval_granted: bool = False, from_orbit: bool = False):
         raw_text = self.input.text().strip()
         if not raw_text:
@@ -511,21 +625,36 @@ class TerminalSession(QWidget):
                 self.input.setFocus()
                 self.orbit_requested.emit(route.payload)
                 return True
+            if route.kind == "slash_empty":
+                self._settle_to_bottom()
+                self.append_system(
+                    "System slash commands: /health, /fix, /trace, /audit, /checkpoint, /rollback, /mode, /theme, /plugins, /clear, /help"
+                )
+                self.input.setFocus()
+                return True
+            if route.kind == "slash":
+                return self._run_slash_command(raw_text)
 
         command = raw_text
         if self.is_busy:
             return False
-        use_native = self._uses_native(command, from_orbit)
-        if command.lower() in {"clear", "cls"} and not use_native:
+        if command.lower() in {"clear", "cls"}:
             self._settle_to_bottom()
             self.clear_console()
             self.input.clear()
             self.input.setFocus()
             return True
-        decision = None if approval_granted else (
-            self.safety.check_powershell_command(command) if use_native and self.preferences["confirm_risky"]
-            else self._approval_decision(command)
-        )
+        use_native = self._uses_native(command, from_orbit)
+        if approval_granted:
+            decision = None
+        elif use_native and self.preferences["confirm_risky"]:
+            decision = (
+                self.safety.check_powershell_command(command)
+                if from_orbit
+                else self.safety.check_manual_powershell_command(command)
+            )
+        else:
+            decision = self._approval_decision(command)
         if decision and not decision.requires_approval:
             decision = None
         if decision:
@@ -582,6 +711,14 @@ class TerminalSession(QWidget):
         self._set_running(False)
 
     def _on_finished(self, result, display_output=True):
+        if self.active_command:
+            self.last_command = self.active_command
+            self.last_exit_code = (
+                result.exit_code
+                if getattr(result, "exit_code", None) is not None
+                else (0 if result.success else 1)
+            )
+            self.last_duration_ms = getattr(result, "duration_ms", None)
         if display_output and result.output:
             (self.append_output if result.success else self.append_error)(result.output)
         if result.actions.get("theme"):

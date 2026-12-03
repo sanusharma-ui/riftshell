@@ -1,0 +1,741 @@
+"""core/slash_commands.py - Typed `/` system control plane for RiftShell Orbit.
+
+Unprefixed terminal input runs directly in the native PowerShell (ConPTY) session.
+RiftShell's own diagnostics, workspace checkpoints, security audit, theme/mode
+switching, and command-repair workflows live cleanly under `/slash` commands so
+they never collide with or hijack real shell binaries.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import platform
+import shlex
+import shutil
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from version import __version__
+
+
+@dataclass(frozen=True)
+class SlashCommandSpec:
+    """Metadata describing a single `/slash` control command."""
+
+    name: str  # without leading slash, e.g. "health"
+    summary: str
+    usage: str
+    category: str
+    aliases: tuple[str, ...] = ()
+
+    @property
+    def slash_name(self) -> str:
+        return f"/{self.name}"
+
+
+@dataclass
+class SlashContext:
+    """Runtime snapshot passed into slash command handlers (Qt-independent)."""
+
+    cwd: Path
+    workspace_root: Path
+    allow_outside_workspace: bool = False
+    history: list[str] = field(default_factory=list)
+    last_command: str = ""
+    last_output: str = ""
+    last_exit_code: int | None = None
+    last_duration_ms: float | None = None
+    native_available: bool = False
+    native_ready: bool = False
+    native_shell_name: str = "PowerShell"
+    virtual_env: str = ""
+    current_theme: str = "ember-grove"
+    current_mode: str = "Balanced"
+    available_modes: tuple[dict[str, Any], ...] = ()
+    plugins_report: Any = None
+    shell_executor: Callable[[str], Any] | None = None
+    plugin_commands_by_plugin: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    plugin_command_names: set[str] = field(default_factory=set)
+
+
+@dataclass(frozen=True)
+class SlashOutcome:
+    """Structured result of executing a `/slash` command."""
+
+    output: str = ""
+    success: bool = True
+    clear_console: bool = False
+    switch_theme: str | None = None
+    switch_mode: str | None = None
+    orbit_prompt: str | None = None
+    check_updates: bool = False
+
+
+SLASH_SPECS: tuple[SlashCommandSpec, ...] = (
+    SlashCommandSpec(
+        name="health",
+        aliases=("doctor", "status"),
+        summary="Run deep system, ConPTY, ONNX router, AI provider, and security diagnostics.",
+        usage="/health",
+        category="Diagnostics & Telemetry",
+    ),
+    SlashCommandSpec(
+        name="fix",
+        aliases=("repair",),
+        summary="Send the last failed shell command + error output to Orbit AI for root-cause repair.",
+        usage="/fix [extra context]",
+        category="AI & Repair",
+    ),
+    SlashCommandSpec(
+        name="trace",
+        aliases=(),
+        summary="Inspect recent Orbit provider, routing, and execution latency spans.",
+        usage="/trace [count]",
+        category="Diagnostics & Telemetry",
+    ),
+    SlashCommandSpec(
+        name="audit",
+        aliases=(),
+        summary="Inspect recent security & execution audit records.",
+        usage="/audit [count]",
+        category="Security & Checkpoints",
+    ),
+    SlashCommandSpec(
+        name="checkpoint",
+        aliases=("checkpoints",),
+        summary="List workspace atomic backup transactions (Time-Travel snapshot history).",
+        usage="/checkpoint [list]",
+        category="Security & Checkpoints",
+    ),
+    SlashCommandSpec(
+        name="rollback",
+        aliases=(),
+        summary="Inspect recoverable backup snapshots for atomic workspace rollback.",
+        usage="/rollback [list]",
+        category="Security & Checkpoints",
+    ),
+    SlashCommandSpec(
+        name="mode",
+        aliases=("modes",),
+        summary="View or switch the active Orbit reasoning & token-budget mode.",
+        usage="/mode [list | current | <name>]",
+        category="AI & Repair",
+    ),
+    SlashCommandSpec(
+        name="theme",
+        aliases=("themes",),
+        summary="View or switch the active RiftShell workspace theme.",
+        usage="/theme [list | current | <name>]",
+        category="Workspace & UI",
+    ),
+    SlashCommandSpec(
+        name="plugins",
+        aliases=(),
+        summary="Inspect loaded and failed RiftShell extension plugins.",
+        usage="/plugins",
+        category="Extensions & MCP",
+    ),
+    SlashCommandSpec(
+        name="plugin",
+        aliases=(),
+        summary="Execute a registered RiftShell plugin command without polluting PowerShell.",
+        usage="/plugin <command> [args...]",
+        category="Extensions & MCP",
+    ),
+    SlashCommandSpec(
+        name="mcp",
+        aliases=(),
+        summary="Inspect tool runtime and Model Context Protocol (MCP) server status.",
+        usage="/mcp",
+        category="Extensions & MCP",
+    ),
+    SlashCommandSpec(
+        name="history",
+        aliases=(),
+        summary="Display recent terminal & Orbit commands from this session.",
+        usage="/history [count]",
+        category="Workspace & UI",
+    ),
+    SlashCommandSpec(
+        name="clear",
+        aliases=("cls",),
+        summary="Clear the active terminal display and scrollback.",
+        usage="/clear",
+        category="Workspace & UI",
+    ),
+    SlashCommandSpec(
+        name="version",
+        aliases=(),
+        summary="Show RiftShell version, Python runtime, and execution architecture.",
+        usage="/version",
+        category="Diagnostics & Telemetry",
+    ),
+    SlashCommandSpec(
+        name="update",
+        aliases=(),
+        summary="Check for newer RiftShell releases.",
+        usage="/update",
+        category="Workspace & UI",
+    ),
+    SlashCommandSpec(
+        name="help",
+        aliases=("?", "commands"),
+        summary="Show RiftShell's 3-lane architecture and all `/slash` system commands.",
+        usage="/help [command]",
+        category="Workspace & UI",
+    ),
+)
+
+
+def slash_completion_names() -> tuple[str, ...]:
+    """Return sorted `/command` strings for tab-completion and suggestions."""
+    names: set[str] = set()
+    for spec in SLASH_SPECS:
+        names.add(spec.slash_name)
+        for alias in spec.aliases:
+            if alias != "?":
+                names.add(f"/{alias}")
+    return tuple(sorted(names))
+
+
+def slash_palette_entries() -> list[tuple[str, str, str]]:
+    """Return `(kind, command, description)` tuples for the Ctrl+K Command Palette."""
+    return [
+        ("command", spec.slash_name, f"{spec.usage} — {spec.summary}")
+        for spec in SLASH_SPECS
+    ]
+
+
+class SlashCommandRouter:
+    """Executes `/slash` control-plane commands cleanly and deterministically."""
+
+    def __init__(self, specs: tuple[SlashCommandSpec, ...] = SLASH_SPECS) -> None:
+        self._specs = specs
+        self._by_name: dict[str, SlashCommandSpec] = {}
+        for spec in specs:
+            self._by_name[spec.name.lower()] = spec
+            for alias in spec.aliases:
+                self._by_name[alias.lower()] = spec
+
+    def resolve(self, name: str) -> SlashCommandSpec | None:
+        cleaned = name.strip().lstrip("/").lower()
+        return self._by_name.get(cleaned)
+
+    def execute(self, raw_slash: str, ctx: SlashContext) -> SlashOutcome:
+        stripped = raw_slash.strip()
+        if not stripped.startswith("/"):
+            return SlashOutcome(
+                output="Slash commands must begin with '/'. Type /help for options.",
+                success=False,
+            )
+
+        body = stripped[1:].strip()
+        if not body:
+            return self._handle_help([], ctx)
+
+        parts = body.split(maxsplit=1)
+        cmd_token = parts[0].lower()
+        raw_args = parts[1].strip() if len(parts) > 1 else ""
+        try:
+            args = shlex.split(raw_args, posix=False) if raw_args else []
+            args = [arg.strip("\"'") if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in "\"'" else arg for arg in args]
+        except ValueError:
+            args = raw_args.split() if raw_args else []
+
+        spec = self.resolve(cmd_token)
+        if spec is None:
+            # Allow direct `/<plugin_cmd>` invocation ONLY for genuine loaded plugin commands
+            if cmd_token in ctx.plugin_command_names and ctx.shell_executor is not None:
+                return self._run_plugin_command(cmd_token, raw_args, ctx)
+            return SlashOutcome(
+                output=(
+                    f"Unknown system command '/{cmd_token}'.\n"
+                    "Type /help to browse RiftShell system commands, or omit '/' to run in PowerShell."
+                ),
+                success=False,
+            )
+
+        handlers: dict[str, Callable[[list[str], SlashContext], SlashOutcome]] = {
+            "help": self._handle_help,
+            "health": self._handle_health,
+            "fix": lambda a, c: self._handle_fix(raw_args, c),
+            "trace": self._handle_trace,
+            "audit": self._handle_audit,
+            "checkpoint": self._handle_checkpoint,
+            "rollback": self._handle_rollback,
+            "mode": self._handle_mode,
+            "theme": self._handle_theme,
+            "plugins": self._handle_plugins,
+            "plugin": lambda a, c: self._handle_plugin_dispatch(raw_args, c),
+            "mcp": self._handle_mcp,
+            "history": self._handle_history,
+            "clear": lambda a, c: SlashOutcome(clear_console=True),
+            "version": self._handle_version,
+            "update": lambda a, c: SlashOutcome(
+                output="Checking for RiftShell updates...",
+                check_updates=True,
+            ),
+        }
+        handler = handlers[spec.name]
+        return handler(args, ctx)
+
+    def _handle_help(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
+        if args:
+            target = self.resolve(args[0])
+            if target is None:
+                return SlashOutcome(
+                    output=f"No system command named '/{args[0].lstrip('/')}'. Run /help to list all.",
+                    success=False,
+                )
+            aliases = (
+                f" (aliases: {', '.join('/' + a for a in target.aliases)})"
+                if target.aliases
+                else ""
+            )
+            return SlashOutcome(
+                output=(
+                    f"{target.slash_name}{aliases}\n"
+                    f"  Category : {target.category}\n"
+                    f"  Usage    : {target.usage}\n"
+                    f"  Summary  : {target.summary}"
+                )
+            )
+
+        lines = [
+            f"RiftShell Orbit v{__version__} — 3-Lane Terminal Architecture",
+            "============================================================",
+            "  1. PowerShell Lane : Type any real command (`git status`, `ls`, `python`, pipes)",
+            "  2. /slash Lane     : System diagnostics, checkpoints, audit, modes & UI controls",
+            "  3. @orbit Lane     : Autonomous AI workspace agent (`@orbit <task>` or `@o <task>`)",
+            "",
+        ]
+        by_cat: dict[str, list[SlashCommandSpec]] = {}
+        for spec in self._specs:
+            by_cat.setdefault(spec.category, []).append(spec)
+
+        for category, items in by_cat.items():
+            lines.append(f"[{category}]")
+            for spec in items:
+                lines.append(f"  {spec.usage:<32} {spec.summary}")
+            lines.append("")
+
+        return SlashOutcome(output="\n".join(lines).rstrip())
+
+    def _handle_health(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
+        issues: list[str] = []
+
+        # 1. Host & Process Diagnostics
+        py_ver = sys.version.split()[0]
+        os_label = f"{platform.system()} {platform.release()} ({platform.machine()})"
+        rss_mb = "n/a"
+        if importlib.util.find_spec("psutil"):
+            try:
+                import psutil
+
+                rss_mb = f"{psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024):.1f} MB"
+            except Exception:
+                pass
+
+        disk_info = "n/a"
+        try:
+            usage = shutil.disk_usage(ctx.workspace_root if ctx.workspace_root.exists() else Path.cwd())
+            free_gb = usage.free / (1024**3)
+            total_gb = usage.total / (1024**3)
+            disk_info = f"{free_gb:.1f} GB free / {total_gb:.1f} GB total"
+            if free_gb < 1.0:
+                issues.append("Low disk space (< 1 GB free) on workspace drive.")
+        except Exception:
+            pass
+
+        # 2. Native ConPTY Shell
+        has_winpty = bool(importlib.util.find_spec("winpty"))
+        has_pyte = bool(importlib.util.find_spec("pyte"))
+        if ctx.native_available and ctx.native_ready:
+            pty_status = f"ONLINE ({ctx.native_shell_name} ConPTY · ready)"
+        elif ctx.native_available:
+            pty_status = f"STARTING/BUSY ({ctx.native_shell_name} ConPTY)"
+        elif has_winpty and has_pyte:
+            pty_status = "INSTALLED (headless / inactive in this view)"
+        else:
+            pty_status = "DEGRADED (missing pywinpty or pyte)"
+            issues.append("Install pywinpty and pyte for native PowerShell ConPTY execution.")
+
+        # 3. Local Edge ONNX Intent Router
+        has_ort = bool(importlib.util.find_spec("onnxruntime"))
+        has_tok = bool(importlib.util.find_spec("tokenizers"))
+        model_dir = Path(__file__).resolve().parent.parent / "assets" / "intent-model"
+        has_weights = (model_dir / "model.onnx").is_file() and (model_dir / "tokenizer.json").is_file()
+        if has_ort and has_tok and has_weights:
+            edge_status = "READY (MiniLM ONNX + Tokenizer verified)"
+        elif has_ort and has_tok:
+            edge_status = "WEIGHTS MISSING (run `python scripts/setup_intent_model.py`)"
+            issues.append("Local ONNX intent weights missing; run `python scripts/setup_intent_model.py`.")
+        else:
+            edge_status = "OPTIONAL DEPS MISSING (onnxruntime / tokenizers)"
+
+        # 4. AI Provider & SDK Readiness (never expose secret values!)
+        has_modern_genai = bool(importlib.util.find_spec("google.genai"))
+        has_legacy_genai = bool(importlib.util.find_spec("google.generativeai"))
+        has_groq_sdk = bool(importlib.util.find_spec("groq"))
+        provider_summary = "unconfigured"
+        configured_backends: list[str] = []
+        try:
+            from ai.desktop_settings import load_desktop_config
+
+            cfg = load_desktop_config()
+            if cfg.groq_api_key and has_groq_sdk:
+                configured_backends.append(f"Groq ({cfg.groq_model})")
+            if cfg.gemini_api_key and (has_modern_genai or has_legacy_genai):
+                sdk_tag = "google-genai" if has_modern_genai else "legacy-sdk"
+                configured_backends.append(f"Gemini ({cfg.gemini_model}, {sdk_tag})")
+            if cfg.ollama_model:
+                configured_backends.append(f"Ollama ({cfg.ollama_model} @ {cfg.ollama_base_url})")
+            order = " -> ".join(cfg.ai_provider_order) if cfg.ai_provider == "auto" else cfg.ai_provider
+            provider_summary = (
+                f"mode={cfg.ai_provider} ({order}) | ready: {', '.join(configured_backends)}"
+                if configured_backends
+                else f"mode={cfg.ai_provider} | NO CREDENTIALS CONFIGURED"
+            )
+            if not configured_backends:
+                issues.append("No AI provider key/model configured (open Ctrl+, Settings to add Groq, Gemini, or Ollama).")
+        except Exception as exc:
+            provider_summary = f"config warning ({exc})"
+
+        # 5. Security, Checkpoints & Audit Trail
+        access_mode = "FULL_PC (outside workspace allowed)" if ctx.allow_outside_workspace else "WORKSPACE_ONLY (sandboxed to root)"
+        backups_dir = ctx.workspace_root / ".ai_backups"
+        checkpoint_count = 0
+        try:
+            if backups_dir.is_dir():
+                checkpoint_count = sum(1 for p in backups_dir.iterdir() if p.is_dir())
+        except OSError:
+            pass
+
+        audit_path = Path.home() / ".riftshell" / "audit.jsonl"
+        audit_entries = 0
+        try:
+            if audit_path.is_file():
+                with audit_path.open("r", encoding="utf-8", errors="replace") as handle:
+                    audit_entries = sum(1 for line in handle if line.strip())
+        except OSError:
+            pass
+
+        verdict = "HEALTHY" if not issues else f"ATTENTION ({len(issues)} item{'s' if len(issues) != 1 else ''})"
+        lines = [
+            f"RiftShell System Health Report  [{verdict}]",
+            "------------------------------------------------------------",
+            f"  Version & OS     : RiftShell v{__version__} · Python {py_ver} · {os_label}",
+            f"  Resource Usage   : RSS {rss_mb} · Disk {disk_info}",
+            f"  Native Shell     : {pty_status}",
+            f"  Working Dir      : {ctx.cwd}" + (f" (venv: {Path(ctx.virtual_env).name})" if ctx.virtual_env else ""),
+            f"  Edge AI Router   : {edge_status}",
+            f"  Cloud/Local LLMs : {provider_summary}",
+            f"  Active UI & Mode : theme={ctx.current_theme} · orbit_mode={ctx.current_mode}",
+            f"  Security Boundary: {access_mode}",
+            f"  Workspace Root   : {ctx.workspace_root}",
+            f"  Safety Artifacts : {checkpoint_count} backup transaction(s) · {audit_entries} audit log event(s)",
+        ]
+        if issues:
+            lines.append("")
+            lines.append("Recommendations:")
+            for item in issues:
+                lines.append(f"  - {item}")
+
+        return SlashOutcome(output="\n".join(lines), success=True)
+
+    def _handle_fix(self, extra_instructions: str, ctx: SlashContext) -> SlashOutcome:
+        has_recent_cmd = bool(ctx.last_command.strip())
+        if not has_recent_cmd and not extra_instructions.strip():
+            return SlashOutcome(
+                output=(
+                    "No recent command is recorded in this session yet.\n"
+                    "Run a command in the terminal first, or describe the issue: `/fix <what failed>`."
+                ),
+                success=False,
+            )
+
+        parts = ["Diagnose the terminal failure below, identify the root cause, and propose a concrete fix."]
+        if has_recent_cmd:
+            exit_str = f"exit_code={ctx.last_exit_code}" if ctx.last_exit_code is not None else "status=recorded"
+            parts.append(f"Command: `{ctx.last_command}` ({exit_str}) in `{ctx.cwd}`")
+        if ctx.last_output.strip():
+            excerpt = ctx.last_output.strip()[-4000:]
+            parts.append(f"Terminal output:\n```\n{excerpt}\n```")
+        if extra_instructions.strip():
+            parts.append(f"User note: {extra_instructions.strip()}")
+
+        prompt = "\n\n".join(parts)
+        headline = f"Sending `{ctx.last_command or 'issue'}` diagnostics to Orbit AI..."
+        return SlashOutcome(output=headline, success=True, orbit_prompt=prompt)
+
+    def _handle_trace(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
+        limit = 15
+        if args:
+            try:
+                limit = max(1, min(100, int(args[0])))
+            except ValueError:
+                return SlashOutcome(output="Usage: /trace [count] (1-100)", success=False)
+
+        from ai.provider_runtime import PROVIDER_RUNTIME
+
+        events = PROVIDER_RUNTIME.diagnostics()[-limit:]
+        if not events:
+            return SlashOutcome(output="No Orbit runtime trace spans recorded in this session yet.")
+
+        lines = [f"Orbit Runtime Telemetry (latest {len(events)} span(s)):", ""]
+        for idx, ev in enumerate(events, 1):
+            kind = str(ev.get("event", "span"))
+            elapsed = ev.get("elapsed_seconds")
+            ms_str = f"{float(elapsed) * 1000:.1f}ms" if isinstance(elapsed, (int, float)) else "-"
+            details = []
+            for key in ("provider", "outcome", "kind", "mode", "estimated_prompt_tokens", "response_chars", "success"):
+                if key in ev and ev[key] is not None:
+                    details.append(f"{key}={ev[key]}")
+            detail_str = " · ".join(details) if details else "recorded"
+            lines.append(f"  {idx:>2}. [{kind:<16}] {ms_str:>8}  |  {detail_str}")
+        return SlashOutcome(output="\n".join(lines))
+
+    def _handle_audit(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
+        limit = 15
+        if args:
+            try:
+                limit = max(1, min(100, int(args[0])))
+            except ValueError:
+                return SlashOutcome(output="Usage: /audit [count] (1-100)", success=False)
+
+        audit_path = Path.home() / ".riftshell" / "audit.jsonl"
+        try:
+            if not audit_path.is_file():
+                return SlashOutcome(output=f"No audit events recorded yet ({audit_path}).")
+            raw_lines = [
+                line.strip()
+                for line in audit_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if line.strip()
+            ]
+        except OSError as exc:
+            return SlashOutcome(output=f"Could not read audit log: {exc}", success=False)
+
+        recent = raw_lines[-limit:]
+        if not recent:
+            return SlashOutcome(output="Audit log is currently empty.")
+
+        lines = [f"Security & Execution Audit Log (latest {len(recent)} of {len(raw_lines)} entries):", ""]
+        for raw in recent:
+            try:
+                item = json.loads(raw)
+                ts = str(item.get("timestamp", ""))[:19].replace("T", " ")
+                src = str(item.get("source", "local"))
+                tier = item.get("tier", "?")
+                act = str(item.get("action", ""))
+                res = str(item.get("result", ""))
+                lines.append(f"  {ts}  [{src:<8} | tier {tier}]  {act} -> {res}")
+            except json.JSONDecodeError:
+                lines.append(f"  [malformed entry] {raw[:80]}")
+        return SlashOutcome(output="\n".join(lines))
+
+    def _list_backup_transactions(self, workspace_root: Path) -> list[tuple[str, int]]:
+        backups_dir = workspace_root / ".ai_backups"
+        if not backups_dir.is_dir():
+            return []
+        entries: list[tuple[str, int]] = []
+        for child in sorted(backups_dir.iterdir(), key=lambda p: p.name, reverse=True):
+            if child.is_dir():
+                file_count = sum(1 for f in child.rglob("*") if f.is_file())
+                entries.append((child.name, file_count))
+        return entries
+
+    def _handle_checkpoint(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
+        txs = self._list_backup_transactions(ctx.workspace_root)
+        if not txs:
+            return SlashOutcome(
+                output=(
+                    f"No workspace backup checkpoints found under {ctx.workspace_root / '.ai_backups'}.\n"
+                    "Approved Orbit file edits automatically create atomic backup transactions here."
+                )
+            )
+        lines = [f"Workspace Backup Checkpoints ({len(txs)} transaction(s)):", ""]
+        for tx_id, count in txs[:20]:
+            lines.append(f"  - {tx_id}  ({count} backed-up file{'s' if count != 1 else ''})")
+        return SlashOutcome(output="\n".join(lines))
+
+    def _handle_rollback(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
+        txs = self._list_backup_transactions(ctx.workspace_root)
+        if not txs:
+            return SlashOutcome(output="No backup transactions available to roll back in this workspace.")
+        lines = [
+            f"Available Atomic Backup Transactions ({len(txs)}):",
+            "",
+        ]
+        for tx_id, count in txs[:15]:
+            lines.append(f"  - {tx_id}  ({count} file{'s' if count != 1 else ''}) -> .ai_backups/{tx_id}")
+        lines.append("")
+        lines.append("Note: One-command SHA-256 `/rollback <tx_id>` restoration activates in Step 4.")
+        return SlashOutcome(output="\n".join(lines))
+
+    def _handle_theme(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
+        from ui.themes import THEMES, get_theme
+
+        if not args or args[0].lower() == "list":
+            lines = ["Available RiftShell Themes:", ""]
+            for key, theme in THEMES.items():
+                marker = "* " if key == ctx.current_theme else "  "
+                aliases = f" (aliases: {', '.join(theme.aliases)})" if theme.aliases else ""
+                lines.append(f"  {marker}{key:<20} {theme.display_name}{aliases}")
+            lines.append("")
+            lines.append("Switch with: `/theme <name>`")
+            return SlashOutcome(output="\n".join(lines))
+
+        if args[0].lower() == "current":
+            theme = get_theme(ctx.current_theme)
+            return SlashOutcome(output=f"Active theme: {theme.display_name} ({theme.key})")
+
+        requested = " ".join(args).strip()
+        try:
+            theme = get_theme(requested)
+        except KeyError:
+            valid = ", ".join(THEMES.keys())
+            return SlashOutcome(
+                output=f"Unknown theme '{requested}'. Available themes: {valid}",
+                success=False,
+            )
+        return SlashOutcome(
+            output=f"Switched workspace theme to {theme.display_name} ({theme.key}).",
+            switch_theme=theme.key,
+        )
+
+    def _handle_mode(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
+        modes = ctx.available_modes
+        if not modes:
+            try:
+                from ai.desktop_settings import load_mode_preferences
+
+                loaded, selected = load_mode_preferences()
+                modes = tuple(
+                    {
+                        "name": m.name,
+                        "prompt_tokens": m.prompt_tokens,
+                        "output_tokens": m.output_tokens,
+                        "max_steps": m.max_steps,
+                        "max_files": m.max_files,
+                    }
+                    for m in loaded
+                )
+                ctx.current_mode = selected.name
+            except Exception as exc:
+                return SlashOutcome(output=f"Could not load Orbit modes: {exc}", success=False)
+
+        if not args or args[0].lower() == "list":
+            lines = ["Configured Orbit Execution Modes:", ""]
+            for m in modes:
+                marker = "* " if str(m["name"]).lower() == ctx.current_mode.lower() else "  "
+                lines.append(
+                    f"  {marker}{m['name']:<14} ~{m['prompt_tokens']} prompt tok · "
+                    f"{m['output_tokens']} out tok · {m['max_steps']} steps · {m['max_files']} files"
+                )
+            lines.append("")
+            lines.append("Switch with: `/mode <name>`")
+            return SlashOutcome(output="\n".join(lines))
+
+        if args[0].lower() == "current":
+            return SlashOutcome(output=f"Active Orbit mode: {ctx.current_mode}")
+
+        requested = " ".join(args).strip().lower()
+        for m in modes:
+            if str(m["name"]).lower() == requested:
+                chosen = str(m["name"])
+                return SlashOutcome(
+                    output=f"Switched Orbit mode to {chosen}.",
+                    switch_mode=chosen,
+                )
+        valid = ", ".join(str(m["name"]) for m in modes)
+        return SlashOutcome(
+            output=f"Unknown Orbit mode '{' '.join(args)}'. Available modes: {valid}",
+            success=False,
+        )
+
+    def _handle_plugins(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
+        report = ctx.plugins_report
+        if report is None:
+            return SlashOutcome(output="Plugin subsystem is not initialized in this session.")
+        loaded = getattr(report, "loaded", ()) or ()
+        failed = getattr(report, "failed", ()) or ()
+        lines = [f"RiftShell Plugins ({len(loaded)} loaded, {len(failed)} failed):", ""]
+        for item in loaded:
+            mapped = ctx.plugin_commands_by_plugin.get(item.name) or getattr(item, "commands", ()) or ()
+            cmds = ", ".join(mapped) if mapped else "no commands"
+            lines.append(f"  [OK]   {item.name} v{item.version} — {item.description} (commands: {cmds})")
+        for item in failed:
+            label = getattr(item, "name", None) or getattr(item, "source", "plugin")
+            lines.append(f"  [FAIL] {label} — {getattr(item, 'error', 'load error')}")
+        if ctx.plugin_command_names:
+            lines.append("")
+            lines.append("Run a plugin command via: `/plugin <command> [args]`")
+        return SlashOutcome(output="\n".join(lines))
+
+    def _handle_plugin_dispatch(self, raw_args: str, ctx: SlashContext) -> SlashOutcome:
+        stripped = raw_args.strip()
+        if not stripped:
+            return SlashOutcome(
+                output="Usage: /plugin <command_name> [args...]\nRun /plugins to inspect installed plugin commands.",
+                success=False,
+            )
+        parts = stripped.split(maxsplit=1)
+        cmd_name = parts[0].lower()
+        rest = parts[1] if len(parts) > 1 else ""
+        if cmd_name not in ctx.plugin_command_names:
+            available = ", ".join(sorted(ctx.plugin_command_names)) or "(none)"
+            return SlashOutcome(
+                output=f"'{cmd_name}' is not a registered plugin command. Available plugin commands: {available}",
+                success=False,
+            )
+        return self._run_plugin_command(cmd_name, rest, ctx)
+
+    def _run_plugin_command(self, cmd_name: str, rest: str, ctx: SlashContext) -> SlashOutcome:
+        if ctx.shell_executor is None:
+            return SlashOutcome(output="Plugin command executor is unavailable.", success=False)
+        line = f"{cmd_name} {rest}".strip()
+        res = ctx.shell_executor(line)
+        return SlashOutcome(output=str(getattr(res, "output", "")), success=bool(getattr(res, "success", True)))
+
+    def _handle_mcp(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
+        has_playwright = bool(importlib.util.find_spec("playwright"))
+        lines = [
+            "RiftShell Tool & MCP Runtime Status",
+            "-----------------------------------",
+            "  Built-in Workspace Bridge : ACTIVE (filesystem inspection, atomic diff writes, shell bridge)",
+            f"  Playwright Browser Module : {'INSTALLED' if has_playwright else 'NOT INSTALLED (`pip install playwright`)'}",
+            "  External MCP Servers      : Ready for stdio client integration (Step 6)",
+        ]
+        return SlashOutcome(output="\n".join(lines))
+
+    def _handle_history(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
+        limit = 20
+        if args:
+            try:
+                limit = max(1, min(200, int(args[0])))
+            except ValueError:
+                return SlashOutcome(output="Usage: /history [count] (1-200)", success=False)
+        if not ctx.history:
+            return SlashOutcome(output="No commands recorded in this session yet.")
+        recent = ctx.history[-limit:]
+        start_idx = len(ctx.history) - len(recent) + 1
+        lines = [f"Session History (last {len(recent)} of {len(ctx.history)}):", ""]
+        for offset, entry in enumerate(recent):
+            lines.append(f"  {start_idx + offset:>3}  {entry}")
+        return SlashOutcome(output="\n".join(lines))
+
+    def _handle_version(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
+        return SlashOutcome(
+            output=(
+                f"RiftShell Orbit v{__version__}\n"
+                f"Python {sys.version.split()[0]} on {platform.system()} {platform.release()}\n"
+                "Architecture: 3-Lane Agentic Terminal (Native ConPTY PowerShell + /slash Control Plane + @orbit AI)"
+            )
+        )
+
+
+SLASH_ROUTER = SlashCommandRouter()

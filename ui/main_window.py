@@ -12,39 +12,79 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPointF, QSettings, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
-    QColor, QFont, QIcon, QKeySequence, QLinearGradient, QPainter,
-    QRadialGradient, QShortcut,
+    QColor,
+    QFont,
+    QIcon,
+    QKeySequence,
+    QLinearGradient,
+    QPainter,
+    QRadialGradient,
+    QShortcut,
 )
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QFrame, QHBoxLayout, QInputDialog, QLabel,
-    QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton,
-    QSplitter, QStackedWidget, QTabWidget, QToolButton, QVBoxLayout, QWidget,
+    QApplication,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSplitter,
+    QStackedWidget,
+    QTabWidget,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
 )
 
 from ai.code_writer import WriteResult
 from ai.config import AIConfig
 from ai.desktop_settings import load_desktop_config, saved_telegram_token_exists
 from ai.telegram_control import TelegramControlService
-from core.native_terminal import native_dependency_error
+from core.native_terminal import native_dependency_error  # noqa: F401
 from core.shell import Shell
 from ui.dialogs import (
-    CommandExplorerDialog, CommandPalette, HistoryDialog,
-    PluginsDialog, PreferencesDialog,
+    CommandExplorerDialog,
+    CommandPalette,
+    HistoryDialog,
+    PluginsDialog,
+    PreferencesDialog,
 )
 from ui.input_router import (
-    ORBIT_ALIASES, InputRoute, fuzzy_score, is_orbit_prefix,
-    pending_action_reply, route_input,
+    ORBIT_ALIASES,
+    SLASH_PREFIX,
+    InputRoute,
+    fuzzy_score,
+    is_orbit_prefix,
+    is_slash_prefix,
+    pending_action_reply,
+    route_input,
 )
 from ui.orbit import (
-    FileWriteWorker, OrbitPanel, OrbitWorker, PreviewWorker, ToolWorker,
+    FileWriteWorker,
+    OrbitPanel,
+    OrbitWorker,
+    PreviewWorker,
+    ToolWorker,
 )
 from ui.terminal import (
-    CommandInput, CommandWorker, OrbitApprovalBar, TerminalSession,
+    CommandInput,
+    CommandWorker,
+    OrbitApprovalBar,
+    TerminalSession,
 )
 from ui.themes import build_stylesheet, get_theme
 from ui.widgets import (
-    CustomTitleBar, HUDFrame, HeroLogoWidget, _make_vector_icon,
-    _paint_hud_brackets, animate_dialog_flip_open,
+    CustomTitleBar,
+    HeroLogoWidget,
+    HUDFrame,
+    _make_vector_icon,
+    _paint_hud_brackets,
+    animate_dialog_flip_open,
 )
 from update_ui import UpdateController
 from version import __version__
@@ -608,8 +648,9 @@ class MainWindow(QMainWindow):
             failed = len(plugins.failed) if plugins else 0
             self.plugin_summary.setText(f"{loaded} active  ·  {failed} attention")
             status_str = "● READY" if not session.is_busy else "● RUNNING"
+            shell_tag = "PowerShell ConPTY" if session.native else "Fallback Shell"
             self.status_label.setText(
-                f"{status_str}    │    {session.shell.ctx.cwd}    │    {len(session.shell.registry.all_names())} commands"
+                f"{status_str}    │    {session.shell.ctx.cwd}    │    {shell_tag} · /slash · @orbit"
             )
         if hasattr(self, "safety_label"):
             self.safety_label.setText("⛨  SAFE MODE" if self.preferences.get("confirm_risky", True) else "⚡  FAST MODE")
@@ -649,11 +690,12 @@ class MainWindow(QMainWindow):
     def _insert_command(self, command: str):
         session = self.current_session()
         if session:
-            if session.is_busy and not command.startswith("@"):
+            if session.is_busy and not command.startswith(("@", "/")):
                 return
             if command.startswith("@") and self._right_collapsed:
                 self.set_right_collapsed(False)
-            session.input.setText(command + " ")
+            suffix = " " if command.startswith("@") or " " in command else ""
+            session.input.setText(command + suffix)
             session.input.setCursorPosition(len(session.input.text()))
             session.input.setFocus()
 
@@ -1052,6 +1094,7 @@ __all__ = [
     "PluginsDialog",
     "PreferencesDialog",
     "PreviewWorker",
+    "SLASH_PREFIX",
     "TerminalSession",
     "ToolWorker",
     "_make_vector_icon",
@@ -1059,6 +1102,7 @@ __all__ = [
     "animate_dialog_flip_open",
     "fuzzy_score",
     "is_orbit_prefix",
+    "is_slash_prefix",
     "pending_action_reply",
     "route_input",
 ]
