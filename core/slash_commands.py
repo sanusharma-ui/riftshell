@@ -156,8 +156,8 @@ SLASH_SPECS: tuple[SlashCommandSpec, ...] = (
     SlashCommandSpec(
         name="mcp",
         aliases=(),
-        summary="Inspect tool runtime and Model Context Protocol (MCP) server status.",
-        usage="/mcp",
+        summary="Connect to Model Context Protocol (MCP) stdio servers; list tools and call them.",
+        usage="/mcp [status | tools [server] | call <server> <tool> [json] | stop]",
         category="Extensions & MCP",
     ),
     SlashCommandSpec(
@@ -279,7 +279,7 @@ class SlashCommandRouter:
             "theme": self._handle_theme,
             "plugins": self._handle_plugins,
             "plugin": lambda a, c: self._handle_plugin_dispatch(raw_args, c),
-            "mcp": self._handle_mcp,
+            "mcp": lambda a, c: self._handle_mcp(a, c, raw_args),
             "history": self._handle_history,
             "clear": lambda a, c: SlashOutcome(clear_console=True),
             "version": self._handle_version,
@@ -359,7 +359,7 @@ class SlashCommandRouter:
         except Exception:
             pass
 
-        # 2. Native ConPTY Shell
+        # 2. Native ConPTY Shell & Kernel Job Object containment
         has_winpty = bool(importlib.util.find_spec("winpty"))
         has_pyte = bool(importlib.util.find_spec("pyte"))
         if ctx.native_available and ctx.native_ready:
@@ -371,6 +371,19 @@ class SlashCommandRouter:
         else:
             pty_status = "DEGRADED (missing pywinpty or pyte)"
             issues.append("Install pywinpty and pyte for native PowerShell ConPTY execution.")
+
+        job_status = "UNAVAILABLE (non-Windows host)"
+        try:
+            from core.job_object import ProcessJob
+
+            with ProcessJob() as probe_job:
+                job_status = (
+                    "READY (Win32 Job Object · KILL_ON_JOB_CLOSE)"
+                    if probe_job.available
+                    else f"FALLBACK (taskkill; {probe_job.error or 'Job Object disabled'})"
+                )
+        except Exception as exc:
+            job_status = f"FALLBACK ({exc})"
 
         # 3. Local Edge ONNX Intent Router
         has_ort = bool(importlib.util.find_spec("onnxruntime"))
@@ -445,6 +458,7 @@ class SlashCommandRouter:
             f"  Version & OS     : RiftShell v{__version__} · Python {py_ver} · {os_label}",
             f"  Resource Usage   : RSS {rss_mb} · Disk {disk_info}",
             f"  Native Shell     : {pty_status}",
+            f"  Process Isolation: {job_status}",
             f"  Working Dir      : {ctx.cwd}" + (f" (venv: {Path(ctx.virtual_env).name})" if ctx.virtual_env else ""),
             f"  Edge AI Router   : {edge_status}",
             f"  Cloud/Local LLMs : {provider_summary}",
@@ -475,6 +489,10 @@ class SlashCommandRouter:
         parts = ["Diagnose the terminal failure below, identify the root cause, and propose a concrete fix."]
         if has_recent_cmd:
             exit_str = f"exit_code={ctx.last_exit_code}" if ctx.last_exit_code is not None else "status=recorded"
+            if ctx.last_duration_ms is not None:
+                from core.command_blocks import format_duration
+
+                exit_str += f", duration={format_duration(ctx.last_duration_ms)}"
             parts.append(f"Command: `{ctx.last_command}` ({exit_str}) in `{ctx.cwd}`")
         if ctx.last_output.strip():
             excerpt = ctx.last_output.strip()[-4000:]
@@ -495,18 +513,36 @@ class SlashCommandRouter:
                 return SlashOutcome(output="Usage: /trace [count] (1-100)", success=False)
 
         from ai.provider_runtime import PROVIDER_RUNTIME
+        from core.trace_stats import summarize_spans
 
-        events = PROVIDER_RUNTIME.diagnostics()[-limit:]
+        all_events = PROVIDER_RUNTIME.diagnostics()
+        events = all_events[-limit:]
         if not events:
             return SlashOutcome(output="No Orbit runtime trace spans recorded in this session yet.")
 
-        lines = [f"Orbit Runtime Telemetry (latest {len(events)} span(s)):", ""]
+        lines = [f"Orbit Runtime Telemetry (latest {len(events)} of {len(all_events)} span(s)):", ""]
+        stats = summarize_spans(all_events)
+        if stats:
+            lines.append("  Latency by stage (session):")
+            lines.append(f"    {'stage':<18}{'n':>4}{'p50':>10}{'p95':>10}{'max':>10}")
+            for st in stats[:8]:
+                lines.append(
+                    f"    {st.stage:<18}{st.count:>4}{st.p50_ms:>8.0f}ms{st.p95_ms:>8.0f}ms{st.max_ms:>8.0f}ms"
+                )
+            lines.append("")
         for idx, ev in enumerate(events, 1):
-            kind = str(ev.get("event", "span"))
+            kind = str(ev.get("stage", ev.get("event", "span")))
             elapsed = ev.get("elapsed_seconds")
-            ms_str = f"{float(elapsed) * 1000:.1f}ms" if isinstance(elapsed, (int, float)) else "-"
+            ms_str = (
+                f"{float(elapsed) * 1000:.1f}ms"
+                if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool)
+                else "-"
+            )
             details = []
-            for key in ("provider", "outcome", "kind", "mode", "estimated_prompt_tokens", "response_chars", "success"):
+            for key in (
+                "provider", "outcome", "kind", "mode", "continuation",
+                "estimated_prompt_tokens", "response_chars", "success",
+            ):
                 if key in ev and ev[key] is not None:
                     details.append(f"{key}={ev[key]}")
             detail_str = " · ".join(details) if details else "recorded"
@@ -841,16 +877,91 @@ class SlashCommandRouter:
         res = ctx.shell_executor(line)
         return SlashOutcome(output=str(getattr(res, "output", "")), success=bool(getattr(res, "success", True)))
 
-    def _handle_mcp(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
-        has_playwright = bool(importlib.util.find_spec("playwright"))
-        lines = [
-            "RiftShell Tool & MCP Runtime Status",
-            "-----------------------------------",
-            "  Built-in Workspace Bridge : ACTIVE (filesystem inspection, atomic diff writes, shell bridge)",
-            f"  Playwright Browser Module : {'INSTALLED' if has_playwright else 'NOT INSTALLED (`pip install playwright`)'}",
-            "  External MCP Servers      : Ready for stdio client integration (Step 6)",
-        ]
-        return SlashOutcome(output="\n".join(lines))
+    def _handle_mcp(self, args: list[str], ctx: SlashContext, raw_args: str = "") -> SlashOutcome:
+        from ai.mcp_client import McpError, config_path, get_registry
+
+        registry = get_registry(ctx.workspace_root)
+        sub = args[0].lower() if args else "status"
+
+        if sub in {"status", "list"}:
+            has_playwright = bool(importlib.util.find_spec("playwright"))
+            lines = [
+                "RiftShell Tool & MCP Runtime Status",
+                "-----------------------------------",
+                "  Built-in Workspace Bridge : ACTIVE (filesystem inspection, atomic diff writes, shell bridge)",
+                f"  Playwright Browser Module : {'INSTALLED' if has_playwright else 'NOT INSTALLED (`pip install playwright`)'}",
+                f"  MCP Config                : {config_path(ctx.workspace_root)}",
+            ]
+            try:
+                report = registry.status()
+            except McpError as exc:
+                return SlashOutcome(output="\n".join([*lines, f"  MCP Config Error          : {exc}"]), success=False)
+            if not report:
+                lines.append("  External MCP Servers      : none configured")
+                lines.append("")
+                lines.append('Add servers in .riftshell/mcp.json: {"mcpServers": {"git": {"command": "uvx", "args": ["mcp-server-git"]}}}')
+            else:
+                lines.append(f"  External MCP Servers      : {len(report)} configured")
+                for name, info in report.items():
+                    state = "CONNECTED" if info["connected"] else ("ERROR" if info["error"] else "idle")
+                    extra = f" ({info['tools']} tools)" if info["connected"] else (f" - {info['error']}" if info["error"] else "")
+                    lines.append(f"    - {name:<14} [{state}] {info['command']}{extra}")
+                lines.append("")
+                lines.append("Inspect: `/mcp tools [server]` · Invoke: `/mcp call <server> <tool> {json}` · Reset: `/mcp stop`")
+            return SlashOutcome(output="\n".join(lines))
+
+        if sub == "tools":
+            try:
+                targets = [args[1]] if len(args) > 1 else list(registry.configs())
+            except McpError as exc:
+                return SlashOutcome(output=str(exc), success=False)
+            if not targets:
+                return SlashOutcome(output="No MCP servers configured. Run /mcp for setup instructions.", success=False)
+            lines: list[str] = []
+            ok = True
+            for server in targets:
+                try:
+                    tools = registry.tools(server)
+                except McpError as exc:
+                    ok = False
+                    lines.append(f"[{server}] unavailable: {exc}")
+                    continue
+                lines.append(f"[{server}] {len(tools)} tool(s):")
+                for tool in tools:
+                    flag = "read-only" if tool.read_only else "mutating"
+                    lines.append(f"  - {tool.name:<24} [{flag:<9}] {tool.description[:80]}")
+            lines.append("")
+            lines.append("Only read-only tools are exposed to the autonomous agent; mutating tools need an explicit `/mcp call`.")
+            return SlashOutcome(output="\n".join(lines), success=ok)
+
+        if sub == "call":
+            parts = raw_args.split(maxsplit=3)
+            if len(parts) < 3:
+                return SlashOutcome(output="Usage: /mcp call <server> <tool> [json-arguments]", success=False)
+            server, tool = parts[1], parts[2]
+            payload = parts[3].strip() if len(parts) > 3 else "{}"
+            try:
+                arguments = json.loads(payload or "{}")
+                if not isinstance(arguments, dict):
+                    raise ValueError("arguments must be a JSON object")
+            except (ValueError, json.JSONDecodeError) as exc:
+                return SlashOutcome(output=f"Invalid JSON arguments: {exc}", success=False)
+            try:
+                result = registry.call(server, tool, arguments, allow_mutating=True)
+            except McpError as exc:
+                return SlashOutcome(output=f"MCP call failed: {exc}", success=False)
+            header = f"MCP {server}/{tool} -> {'ERROR' if result.is_error else 'ok'}"
+            return SlashOutcome(output=f"{header}\n{result.text}".rstrip(), success=not result.is_error)
+
+        if sub in {"stop", "reset", "retry"}:
+            registry.close_all()
+            registry.errors.clear()
+            return SlashOutcome(output="All MCP server connections closed; failed servers will be retried on next use.")
+
+        return SlashOutcome(
+            output="Usage: /mcp [status | tools [server] | call <server> <tool> [json] | stop]",
+            success=False,
+        )
 
     def _handle_history(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
         limit = 20

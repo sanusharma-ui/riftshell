@@ -79,7 +79,11 @@ def resolve_tool_calls_turn(
             followup_prompt,
             preferred_provider=active_provider,
             max_output_tokens=max_output_tokens,
-            tools=CORE_TOOL_SPECS,
+            tools=(
+                planner._tool_specs()
+                if callable(getattr(planner, "_tool_specs", None))
+                else CORE_TOOL_SPECS
+            ),
         )
         all_errors.extend(step_errors)
         if next_provider:

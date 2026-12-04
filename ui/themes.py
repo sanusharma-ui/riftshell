@@ -570,13 +570,13 @@ QWidget {{
     background-color: transparent;
     color: {TEXT_PRIMARY};
     font-family: {ui_font};
-    font-size: 13px;
+    font-size: 10pt;
 }}
 
 QLabel {{
     background-color: transparent;
     color: {TEXT_SECONDARY};
-    font-size: 12.5px;
+    font-size: 9.5pt;
     font-family: {ui_font};
     min-width: 0;
 }}
@@ -1040,7 +1040,7 @@ QComboBox {{
     border: 1px solid {theme.panelBorder};
     border-radius: 10px;
     padding: 6px 12px;
-    font-size: 12.5px;
+    font-size: 9.5pt;
     min-height: 20px;
 }}
 
@@ -1066,6 +1066,7 @@ QComboBox QAbstractItemView {{
     border-radius: 10px;
     selection-background-color: {theme.selection};
     selection-color: {theme.text};
+    font-size: 9.5pt;
     padding: 4px;
     outline: none;
 }}
@@ -1076,7 +1077,7 @@ QSpinBox {{
     border: 1px solid {theme.panelBorder};
     border-radius: 10px;
     padding: 6px 10px;
-    font-size: 12.5px;
+    font-size: 9.5pt;
     min-height: 20px;
 }}
 
@@ -1099,7 +1100,7 @@ QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
 QCheckBox {{
     color: {theme.text};
     spacing: 8px;
-    font-size: 12.5px;
+    font-size: 9.5pt;
 }}
 
 QCheckBox::indicator {{
@@ -1147,6 +1148,6 @@ QToolTip {{
     border: 1px solid {theme.panelBorder};
     border-radius: 8px;
     padding: 6px 10px;
-    font-size: 12px;
+    font-size: 9pt;
 }}
 """

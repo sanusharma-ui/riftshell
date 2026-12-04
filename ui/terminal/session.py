@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 from ai.provider_runtime import PROVIDER_RUNTIME
 from ai.safety import SafetyPolicy
 from core.base import CommandResult
+from core.command_blocks import build_command_badge
 from core.native_terminal import native_dependency_error
 from core.shell import Shell
 from core.slash_commands import SLASH_ROUTER, SlashContext, slash_completion_names
@@ -420,6 +421,12 @@ class TerminalSession(QWidget):
         elif result.output:
             (self.append_output if result.success else self.append_error)(result.output)
         self.console_stack.setCurrentWidget(self.console)
+        if command and getattr(result, "duration_ms", None) is not None:
+            badge = build_command_badge(
+                getattr(result, "exit_code", None), result.duration_ms
+            )
+            theme = self._theme()
+            self.append_html(badge.text, theme.success if badge.ok else theme.error, badge.glyph)
         self._on_finished(result, display_output=False)
         self._native_changed()
 
@@ -445,7 +452,8 @@ class TerminalSession(QWidget):
         font.setStyleHint(QFont.Monospace)
         font.setFixedPitch(True)
         family = font.family().replace(chr(34), "").replace(";", "")
-        font_css = f'font-family: "{family}"; font-size: {font.pointSize()}pt;'
+        pt = font.pointSize() if font.pointSize() > 0 else font_size
+        font_css = f'font-family: "{family}"; font-size: {pt}pt;'
         self.legacy_completer.popup().setStyleSheet(
             build_stylesheet(self._theme())
             + f"QAbstractItemView#commandSuggestions {{{font_css}}}"

@@ -30,10 +30,13 @@ jobs:
           pip install pytest ruff
 
       - name: Run ruff lint gate on modernized modules
-        run: python -m ruff check core/base.py core/slash_commands.py ui/input_router.py ui/native_session.py ui/terminal/session.py ui/dialogs/palette.py ui/main_window.py ui/orbit/panel.py ui/orbit/workers.py ai/security ai/providers ai/runtime ai/checkpoints.py ai/code_writer.py ai/workspace_tools.py ai/llm.py ai/config.py ai/audit.py ai/audit_log.py ai/risk.py ai/risk_classifier.py ai/safety.py ai/agent_run.py updater.py tests/test_slash_commands.py tests/test_security_engine.py tests/test_native_tool_calling.py tests/test_state_and_checkpoints.py tests/test_updater.py
+        run: python -m ruff check core/base.py core/slash_commands.py ui/input_router.py ui/native_session.py ui/terminal/session.py ui/dialogs/palette.py ui/main_window.py ui/orbit/panel.py ui/orbit/workers.py ai/security ai/providers ai/runtime ai/checkpoints.py ai/code_writer.py ai/mcp_client.py core/job_object.py core/command_blocks.py core/trace_stats.py core/native_terminal.py evals tests/test_mcp_client.py tests/test_job_objects_and_blocks.py tests/test_evals.py ai/workspace_tools.py ai/llm.py ai/config.py ai/audit.py ai/audit_log.py ai/risk.py ai/risk_classifier.py ai/safety.py ai/agent_run.py updater.py tests/test_slash_commands.py tests/test_security_engine.py tests/test_native_tool_calling.py tests/test_state_and_checkpoints.py tests/test_updater.py
 
       - name: Run pytest suite
         run: python -m pytest tests -q -p no:cacheprovider
+
+      - name: Run quantitative benchmark gates
+        run: python -m evals.run_evals --json evals/results/latest.json
 
   build-check:
     name: PyInstaller Packaging Check

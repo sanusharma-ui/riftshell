@@ -1,10 +1,11 @@
 """Desktop editor for user-defined Orbit profiles; saving affects the next task."""
 from dataclasses import replace
 
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame,
-    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, QVBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox,
+    QVBoxLayout, QWidget,
 )
 
 from ai.desktop_settings import load_mode_preferences
@@ -15,7 +16,7 @@ class OrbitModesDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Orbit Execution Modes")
-        self.setMinimumWidth(500)
+        self.setMinimumSize(520, 440)
         modes, selected = load_mode_preferences()
         self.modes = list(modes)
         self.index = -1
@@ -76,18 +77,29 @@ class OrbitModesDialog(QDialog):
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
 
+        form_container = QWidget()
+        form_container.setLayout(form)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(form_container)
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
         layout.setSpacing(12)
         layout.addWidget(eyebrow)
         layout.addWidget(note_card)
-        layout.addLayout(form)
+        layout.addWidget(scroll, 1)
         layout.addLayout(row)
         layout.addSpacing(4)
         layout.addWidget(buttons)
 
         self.selector.currentIndexChanged.connect(self._select)
         self._refresh(next(i for i, mode in enumerate(modes) if mode == selected))
+        screen = QApplication.primaryScreen()
+        screen_h = screen.availableGeometry().height() if screen else 760
+        self.resize(560, min(680, int(screen_h * 0.85)))
 
     def _stash(self):
         if self.index < 0:

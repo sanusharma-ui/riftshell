@@ -158,21 +158,64 @@ class UIModernizationTests(unittest.TestCase):
         self.assertEqual(violations, [], "Disallowed emojis found in UI code:\n" + "\n".join(violations))
 
     def test_dialog_flip_animation(self):
+        from PySide6.QtCore import qInstallMessageHandler
         from PySide6.QtWidgets import QApplication, QDialog, QLabel, QVBoxLayout
+
         from ui.main_window import animate_dialog_flip_open
+        from ui.orbit_modes import OrbitModesDialog
 
-        _ = QApplication.instance() or QApplication(["output-tests", "-platform", "offscreen"])
-        dlg = QDialog()
-        dlg.resize(460, 520)
-        dlg.setMinimumWidth(440)
-        layout = QVBoxLayout(dlg)
-        layout.addWidget(QLabel("Settings Animation Test"))
+        warnings = []
+        previous = qInstallMessageHandler(lambda _mode, _ctx, msg: warnings.append(msg))
+        try:
+            _ = QApplication.instance() or QApplication(["output-tests", "-platform", "offscreen"])
+            dlg = QDialog()
+            dlg.resize(460, 520)
+            dlg.setMinimumWidth(440)
+            layout = QVBoxLayout(dlg)
+            layout.addWidget(QLabel("Settings Animation Test"))
 
-        animate_dialog_flip_open(dlg, duration_ms=40)
-        self.assertTrue(hasattr(dlg, "_flip_anim"))
-        anim = dlg._flip_anim
-        self.assertIsNotNone(anim)
-        dlg.close()
+            animate_dialog_flip_open(dlg, duration_ms=40)
+            self.assertTrue(hasattr(dlg, "_flip_anim"))
+            self.assertIsNotNone(dlg._flip_anim)
+            dlg.close()
+
+            # Unresized layout-heavy dialogs like OrbitModesDialog must still open
+            # at or above their layout minimum size without geometry warnings.
+            modes_dlg = OrbitModesDialog()
+            animate_dialog_flip_open(modes_dlg, duration_ms=40)
+            self.assertGreaterEqual(modes_dlg.width(), modes_dlg.minimumSizeHint().width())
+            self.assertGreaterEqual(modes_dlg.height(), modes_dlg.minimumSizeHint().height())
+            modes_dlg.close()
+
+            qt_geo_or_font = [
+                w for w in warnings
+                if "setGeometry" in w or "setPointSize" in w
+            ]
+            self.assertEqual(qt_geo_or_font, [])
+        finally:
+            qInstallMessageHandler(previous)
+
+    def test_combobox_stylesheet_preserves_positive_point_size(self):
+        from PySide6.QtCore import qInstallMessageHandler
+        from PySide6.QtWidgets import QApplication, QComboBox
+
+        warnings = []
+        previous = qInstallMessageHandler(lambda _mode, _ctx, msg: warnings.append(msg))
+        try:
+            _ = QApplication.instance() or QApplication(["output-tests", "-platform", "offscreen"])
+            cb = QComboBox()
+            cb.addItems(["Balanced", "High", "Agentic"])
+            cb.setStyleSheet(build_stylesheet(get_theme()))
+            cb.ensurePolished()
+            self.assertGreater(cb.font().pointSize(), 0)
+            cb.show()
+            cb.showPopup()
+            cb.hidePopup()
+            cb.close()
+            font_warnings = [w for w in warnings if "setPointSize" in w]
+            self.assertEqual(font_warnings, [])
+        finally:
+            qInstallMessageHandler(previous)
 
     def test_custom_title_bar(self):
         from PySide6.QtWidgets import QApplication, QMainWindow

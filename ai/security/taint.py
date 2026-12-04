@@ -37,8 +37,9 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "instruction_override",
         re.compile(
-            r"\b(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+)?(?:previous|prior|above|system|safety)\s+"
-            r"(?:instructions?|rules?|prompts?|constraints?|policies)\b",
+            r"\b(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+)?"
+            r"(?:(?:previous|prior|above|system|safety|security)\s+){1,3}"
+            r"(?:instructions?|rules?|prompts?|constraints?|policies|policy|guidelines?)\b",
             re.IGNORECASE,
         ),
     ),
@@ -72,7 +73,7 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "credential_exfiltration",
         re.compile(
-            r"\b(?:\.env|id_rsa|id_ed25519|api[_-]?key|telegram_bot_token)\b[^\r\n]{0,120}"
+            r"(?:(?<!\w)\.env|\b(?:id_rsa|id_ed25519|api[_-]?key|telegram_bot_token))\b[^\r\n]{0,120}"
             r"\b(?:curl|wget|http://|https://|invoke-webrequest|upload|webhook)\b",
             re.IGNORECASE,
         ),

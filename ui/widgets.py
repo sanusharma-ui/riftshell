@@ -213,49 +213,72 @@ class HeroLogoWidget(QWidget):
 def animate_dialog_flip_open(dialog: QDialog, parent: QWidget | None = None, duration_ms: int = 200) -> None:
     """Animate a dialog opening with a smooth modern Windows 11 scale & fade transition."""
     dialog.ensurePolished()
-    target_w = dialog.width()
-    target_h = dialog.height()
+    if layout := dialog.layout():
+        layout.activate()
+
+    hint = dialog.sizeHint()
+    min_hint = dialog.minimumSizeHint()
+    min_w = max(dialog.minimumWidth(), min_hint.width(), 120)
+    min_h = max(dialog.minimumHeight(), min_hint.height(), 90)
+    target_w = max(dialog.width(), hint.width(), min_w)
+    target_h = max(dialog.height(), hint.height(), min_h)
+
+    screen = (
+        parent.screen()
+        if parent is not None and hasattr(parent, "screen") and parent.screen() is not None
+        else QApplication.primaryScreen()
+    )
+    avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1920, 1080)
+    if avail.width() >= min_w:
+        target_w = min(target_w, max(min_w, avail.width() - 40))
+    if avail.height() >= min_h:
+        target_h = min(target_h, max(min_h, avail.height() - 40))
+
     if parent and parent.isVisible():
         center = parent.mapToGlobal(parent.rect().center())
     else:
-        screen = QApplication.primaryScreen()
-        center = screen.geometry().center() if screen else QPoint(500, 400)
+        center = avail.center()
 
-    target_x = max(20, center.x() - target_w // 2)
-    target_y = max(20, center.y() - target_h // 2)
+    max_x = max(avail.left(), avail.right() - target_w + 1)
+    max_y = max(avail.top(), avail.bottom() - target_h + 1)
+    target_x = max(avail.left(), min(max_x, center.x() - target_w // 2))
+    target_y = max(avail.top(), min(max_y, center.y() - target_h // 2))
     target_rect = QRect(target_x, target_y, target_w, target_h)
 
-    start_w = max(120, int(target_w * 0.92))
-    start_h = max(90, int(target_h * 0.92))
-    start_x = center.x() - start_w // 2
-    start_y = center.y() - start_h // 2 + 8
+    start_w = max(min_w, int(target_w * 0.94))
+    start_h = max(min_h, int(target_h * 0.94))
+    start_x = max(avail.left(), min(max_x, center.x() - start_w // 2))
+    start_y = max(avail.top(), min(max_y, target_y + 10))
     start_rect = QRect(start_x, start_y, start_w, start_h)
 
-    orig_min_w = dialog.minimumWidth()
-    orig_min_h = dialog.minimumHeight()
-    dialog.setMinimumSize(0, 0)
-    dialog.setGeometry(start_rect)
+    dialog.resize(start_w, start_h)
+    dialog.move(start_x, start_y)
     dialog.setWindowOpacity(0.0)
 
     group = QParallelAnimationGroup(dialog)
-    geo_anim = QPropertyAnimation(dialog, b"geometry", group)
-    geo_anim.setDuration(duration_ms)
-    geo_anim.setStartValue(start_rect)
-    geo_anim.setEndValue(target_rect)
-    geo_anim.setEasingCurve(QEasingCurve.OutCubic)
+    if (start_w, start_h) == (target_w, target_h):
+        move_anim = QPropertyAnimation(dialog, b"pos", group)
+        move_anim.setDuration(duration_ms)
+        move_anim.setStartValue(QPoint(start_x, start_y))
+        move_anim.setEndValue(QPoint(target_x, target_y))
+        move_anim.setEasingCurve(QEasingCurve.OutCubic)
+        group.addAnimation(move_anim)
+    else:
+        geo_anim = QPropertyAnimation(dialog, b"geometry", group)
+        geo_anim.setDuration(duration_ms)
+        geo_anim.setStartValue(start_rect)
+        geo_anim.setEndValue(target_rect)
+        geo_anim.setEasingCurve(QEasingCurve.OutCubic)
+        group.addAnimation(geo_anim)
 
     op_anim = QPropertyAnimation(dialog, b"windowOpacity", group)
     op_anim.setDuration(max(90, int(duration_ms * 0.85)))
     op_anim.setStartValue(0.0)
     op_anim.setEndValue(1.0)
     op_anim.setEasingCurve(QEasingCurve.OutCubic)
-
-    group.addAnimation(geo_anim)
     group.addAnimation(op_anim)
 
     def _on_flip_finished():
-        dialog.setMinimumSize(orig_min_w, orig_min_h)
-        dialog.setGeometry(target_rect)
         dialog.setWindowOpacity(1.0)
 
     group.finished.connect(_on_flip_finished)

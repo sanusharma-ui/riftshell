@@ -84,6 +84,11 @@ class RiskClassifier:
         r"\b(shutdown|restart|reboot)\s+/[sfr]",
         r"(?:powershell|pwsh).*-(?:e|enc|encodedcommand)\b",
         r"(?:curl|wget|irm|iwr).*\|\s*(?:sh|bash|powershell|pwsh|cmd|iex|invoke-expression)",
+        # Irreversible git history / working-tree destruction
+        r"\bgit\s+reset\s+(?:[^\r\n;|&]*\s)?--hard\b",
+        r"\bgit\s+clean\s+(?:[^\r\n;|&]*\s)?-[a-z]*[fdx][a-z]*\b",
+        r"\bgit\s+push\s+(?:[^\r\n;|&]*\s)?(?:--force(?!-with-lease)\b|-f\b)",
+        r"\bgit\s+checkout\s+(?:--\s+)?\.\s*$",
     ]
 
     SAFE_HOTKEYS = {

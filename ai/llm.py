@@ -47,7 +47,7 @@ from ai.runtime import (
 from ai.security.taint import TaintTracker
 from ai.semantic_intent import HybridIntentExtractor
 from ai.workspace_reader import WorkspaceInspection, inspect_workspace_paths
-from ai.workspace_tools import CORE_TOOL_SPECS
+from ai.workspace_tools import get_tool_specs
 from core.parser import CommandParser
 from core.registry import CommandMetadata
 
@@ -299,7 +299,7 @@ class AgentPlanner(LocalFallbackMixin):
                 + "\nThese are suggestions only, not authorization. Decide from the full user request "
                 "whether execution, explanation, or clarification is appropriate."
             )
-        action, errors, provider = self._request_model_action(prompt, tools=CORE_TOOL_SPECS)
+        action, errors, provider = self._request_model_action(prompt, tools=self._tool_specs())
 
         if action is None:
             details = " | ".join(errors) or "No configured provider is available."
@@ -372,7 +372,7 @@ class AgentPlanner(LocalFallbackMixin):
             + json.dumps(sanitized_obs, ensure_ascii=False)
         )
         prompt = self._build_prompt(objective, task_context=continuation_context)
-        action, errors, provider = self._request_model_action(prompt, tools=CORE_TOOL_SPECS)
+        action, errors, provider = self._request_model_action(prompt, tools=self._tool_specs())
         if action is None:
             return AgentAction(
                 "respond",
@@ -566,6 +566,10 @@ class AgentPlanner(LocalFallbackMixin):
             providers = [provider for provider, _ in eligible]
         return None, list(failures.values()), None
 
+    def _tool_specs(self):
+        """Core workspace tools plus any read-only MCP tools configured for this workspace."""
+        return get_tool_specs(self.config.workspace_root)
+
     def _request_model_action(
         self,
         prompt: str,
@@ -686,7 +690,7 @@ class AgentPlanner(LocalFallbackMixin):
             )
         target_tokens = max(self.mode.output_tokens, 2048) if is_write else self.mode.output_tokens
         action, errors, _ = self._request_model_action(
-            prompt, preferred_provider, max_output_tokens=target_tokens, tools=CORE_TOOL_SPECS
+            prompt, preferred_provider, max_output_tokens=target_tokens, tools=self._tool_specs()
         )
         if action is None:
             details = " | ".join(errors) or "No configured provider is available."
@@ -721,7 +725,7 @@ class AgentPlanner(LocalFallbackMixin):
                     correction,
                     preferred_provider,
                     max_output_tokens=target_tokens,
-                    tools=CORE_TOOL_SPECS,
+                    tools=self._tool_specs(),
                 )
                 errors.extend(correction_errors)
                 if corrected is None or corrected.action != "code_write" or not corrected.files:
@@ -760,7 +764,7 @@ class AgentPlanner(LocalFallbackMixin):
             corrected, correction_errors, _ = self._request_model_action(
                 correction,
                 preferred_provider,
-                tools=CORE_TOOL_SPECS,
+                tools=self._tool_specs(),
             )
             if corrected is not None and corrected.action not in {"inspect", "shell"}:
                 return corrected

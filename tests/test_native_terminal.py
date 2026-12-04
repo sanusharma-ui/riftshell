@@ -110,7 +110,21 @@ class NativeTransportTests(unittest.TestCase):
             process.alive = False
             release.set()
 
+        class NoJob:
+            available = False
+            error = "disabled in unit test"
+
+            def assign(self, pid):
+                return False
+
+            def terminate(self, *a, **k):
+                return False
+
+            def close(self):
+                pass
+
         with patch.dict("sys.modules", {"winpty": SimpleNamespace(PTY=lambda *args, **kwargs: process)}), \
+                patch("core.native_terminal.ProcessJob", NoJob), \
                 patch("core.native_terminal.shutil.which", return_value="powershell.exe"), \
                 patch("core.native_terminal.subprocess.CREATE_NO_WINDOW", 0, create=True), \
                 patch("core.native_terminal.subprocess.run", side_effect=terminate):

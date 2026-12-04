@@ -158,6 +158,24 @@ class ToolStepOutcome:
     recoverable_error: bool = False
 
 
+def get_tool_specs(workspace_root: Path | str | None) -> tuple[ToolSpec, ...]:
+    """Core tools plus read-only MCP tools (``readOnlyHint``) configured for the workspace.
+
+    With no ``.riftshell/mcp.json`` this is exactly ``CORE_TOOL_SPECS`` and spawns nothing.
+    """
+    if workspace_root is None:
+        return CORE_TOOL_SPECS
+    try:
+        from ai.mcp_client import config_path, get_registry
+
+        if not config_path(Path(workspace_root)).is_file():
+            return CORE_TOOL_SPECS
+        extra = get_registry(workspace_root).agent_tool_specs()
+    except Exception:
+        return CORE_TOOL_SPECS
+    return CORE_TOOL_SPECS + extra if extra else CORE_TOOL_SPECS
+
+
 def _is_relative_to(path: Path, base: Path) -> bool:
     try:
         path.relative_to(base)
@@ -228,9 +246,42 @@ class WorkspaceToolExecutor:
             return self._write_file(args)
         if name == "run_shell":
             return self._run_shell(args)
+        if name.startswith("mcp__"):
+            return self._call_mcp(name, args)
         return ToolStepOutcome(
             observation=f"Unknown tool '{call.name}'. Available tools: {', '.join(s.name for s in CORE_TOOL_SPECS)}.",
             recoverable_error=True,
+        )
+
+    def _call_mcp(self, qualified: str, args: dict[str, Any]) -> ToolStepOutcome:
+        """Run a read-only MCP tool; its output is untrusted external data (taint-scanned)."""
+        from ai.mcp_client import McpError, get_registry
+        from ai.security.taint import TaintLevel, detect_injection_markers
+
+        registry = get_registry(self.workspace_root)
+        resolved = registry.resolve(qualified)
+        if resolved is None:
+            registry.agent_tool_specs()  # connect + discover once (e.g. fresh process)
+            resolved = registry.resolve(qualified)
+        if resolved is None:
+            return ToolStepOutcome(observation=f"Unknown MCP tool '{qualified}'.", recoverable_error=True)
+        server, tool = resolved
+        try:
+            result = registry.call(server, tool.name, args, allow_mutating=False)
+        except McpError as exc:
+            return ToolStepOutcome(observation=f"MCP call failed: {exc}", recoverable_error=True)
+        if self.taint is not None:
+            markers = detect_injection_markers(result.text)
+            self.taint.mark(
+                TaintLevel.ADVERSARIAL_SUSPECTED if markers else TaintLevel.UNTRUSTED_EXTERNAL,
+                source=f"mcp:{server}/{tool.name}",
+                detail="MCP tool output",
+                markers=markers,
+            )
+        prefix = "MCP tool error: " if result.is_error else ""
+        return ToolStepOutcome(
+            observation=f"{prefix}{result.text}" or "(empty MCP result)",
+            recoverable_error=result.is_error,
         )
 
     def _read_file(self, args: dict[str, Any]) -> ToolStepOutcome:
