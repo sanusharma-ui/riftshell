@@ -1,0 +1,16 @@
+"""ai/runtime - Modular agent runtime components (memory, envelope, tool loop, fallbacks)."""
+from __future__ import annotations
+
+from ai.runtime.envelope import decode_json_value, extract_json_envelope
+from ai.runtime.local_fallbacks import LocalFallbackMixin
+from ai.runtime.memory import MemoryManager, compact_memory_content
+from ai.runtime.tool_loop import resolve_tool_calls_turn
+
+__all__ = [
+    "LocalFallbackMixin",
+    "MemoryManager",
+    "compact_memory_content",
+    "decode_json_value",
+    "extract_json_envelope",
+    "resolve_tool_calls_turn",
+]

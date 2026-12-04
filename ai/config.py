@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ai.modes import OrbitMode, default_modes, modes_from_env
-
+from ai.providers.base import DEFAULT_GEMINI_MODEL, normalize_gemini_model
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_WORKSPACE_ROOT = Path.home() if getattr(sys, "frozen", False) else PROJECT_ROOT
@@ -111,7 +111,7 @@ class AIConfig:
     orbit_modes: tuple[OrbitMode, ...] = field(default_factory=default_modes)
 
     @classmethod
-    def from_env(cls) -> "AIConfig":
+    def from_env(cls) -> AIConfig:
         if not getattr(sys, "frozen", False):
             _load_dotenv(PROJECT_ROOT / ".env")
 
@@ -138,7 +138,7 @@ class AIConfig:
                 default=False,
             ),
             gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-            gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip(),
+            gemini_model=normalize_gemini_model(os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)),
             groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
             groq_model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip(),
             groq_timeout_seconds=_parse_int(os.getenv("GROQ_TIMEOUT_SECONDS"), 30, minimum=1),

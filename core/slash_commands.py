@@ -379,7 +379,6 @@ class SlashCommandRouter:
 
         # 4. AI Provider & SDK Readiness (never expose secret values!)
         has_modern_genai = bool(importlib.util.find_spec("google.genai"))
-        has_legacy_genai = bool(importlib.util.find_spec("google.generativeai"))
         has_groq_sdk = bool(importlib.util.find_spec("groq"))
         provider_summary = "unconfigured"
         configured_backends: list[str] = []
@@ -389,9 +388,8 @@ class SlashCommandRouter:
             cfg = load_desktop_config()
             if cfg.groq_api_key and has_groq_sdk:
                 configured_backends.append(f"Groq ({cfg.groq_model})")
-            if cfg.gemini_api_key and (has_modern_genai or has_legacy_genai):
-                sdk_tag = "google-genai" if has_modern_genai else "legacy-sdk"
-                configured_backends.append(f"Gemini ({cfg.gemini_model}, {sdk_tag})")
+            if cfg.gemini_api_key and has_modern_genai:
+                configured_backends.append(f"Gemini ({cfg.gemini_model}, google-genai)")
             if cfg.ollama_model:
                 configured_backends.append(f"Ollama ({cfg.ollama_model} @ {cfg.ollama_base_url})")
             order = " -> ".join(cfg.ai_provider_order) if cfg.ai_provider == "auto" else cfg.ai_provider

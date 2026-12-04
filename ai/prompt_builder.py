@@ -129,8 +129,10 @@ def build_prompt(planner, user_text, *, workspace_context="", inspection_objecti
         f"Terminal capabilities: {native}"
     )
     tool_rules = (
-        "\n\nORBIT TOOLS & FULL PC CONTROL:\n"
-        "You can control the entire PC and browser using action=tool with these typed tools:\n"
+        "\n\nNATIVE WORKSPACE TOOLS & FULL PC CONTROL:\n"
+        "Prefer structured native function calls when available (`read_file`, `list_dir`, `search_code`, "
+        "`edit_file` surgical search-and-replace, `write_file`, `run_shell`, `check_health`).\n"
+        "You can also control the PC and browser using action=tool with these typed tools:\n"
         "1. run_command: Run any RiftShell command via the exact CLI executor.\n"
         '   {"action":"tool","tool":"run_command","args":{"name":"<cmd>","args":["<arg1>"]},"message":"explanation","continue_after_result":false}\n'
         "2. browser: Full web browser control (goto, click, type, press, scroll, snapshot, read_page_text, back, tabs, close):\n"

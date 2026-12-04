@@ -30,7 +30,7 @@ jobs:
           pip install pytest ruff
 
       - name: Run ruff lint gate on modernized modules
-        run: python -m ruff check core/base.py core/slash_commands.py ui/input_router.py ui/native_session.py ui/terminal/session.py ui/dialogs/palette.py ui/main_window.py ui/orbit/panel.py ai/security ai/audit.py ai/audit_log.py ai/risk.py ai/risk_classifier.py ai/safety.py ai/agent_run.py updater.py tests/test_slash_commands.py tests/test_security_engine.py tests/test_updater.py
+        run: python -m ruff check core/base.py core/slash_commands.py ui/input_router.py ui/native_session.py ui/terminal/session.py ui/dialogs/palette.py ui/main_window.py ui/orbit/panel.py ai/security ai/providers ai/runtime ai/workspace_tools.py ai/llm.py ai/config.py ai/audit.py ai/audit_log.py ai/risk.py ai/risk_classifier.py ai/safety.py ai/agent_run.py updater.py tests/test_slash_commands.py tests/test_security_engine.py tests/test_native_tool_calling.py tests/test_updater.py
 
       - name: Run pytest suite
         run: python -m pytest tests -q -p no:cacheprovider
