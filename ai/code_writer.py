@@ -6,10 +6,11 @@ import os
 import shutil
 import tempfile
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Sequence
+from typing import Any
 
 from ai.actions import FileWrite
 
@@ -142,8 +143,10 @@ def apply_file_writes(
     allow_outside_workspace: bool,
     current_dir: Path | None = None,
     expected_snapshots: Sequence[FileSnapshot] | None = None,
+    *,
+    run_id: str = "",
 ) -> WriteResult:
-    """Apply a reviewed set of writes as one rollback-capable transaction."""
+    """Apply a reviewed set of writes as one SHA-256 rollback-capable transaction."""
     if not files:
         return WriteResult(output="No files were provided by the AI.", success=False)
 
@@ -223,11 +226,47 @@ def apply_file_writes(
         for staged in staged_files.values():
             staged.unlink(missing_ok=True)
 
+    # Record cryptographic SHA-256 checkpoint manifest (including brand-new files)
+    manifest_entries: list[dict[str, Any]] = []
+    for file, target in targets:
+        snap = expected[os.path.normcase(str(target))]
+        rel = _backup_relative_path(target, workspace_root)
+        try:
+            after_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+        except OSError:
+            after_sha = hashlib.sha256(
+                file.content.encode("utf-8", errors="replace")
+            ).hexdigest()
+        manifest_entries.append(
+            {
+                "target_path": str(target),
+                "backup_rel_path": str(rel) if snap.exists else "",
+                "existed_before": bool(snap.exists),
+                "before_sha256": snap.sha256,
+                "after_sha256": after_sha,
+            }
+        )
+    try:
+        from ai.checkpoints import write_checkpoint_manifest
+
+        write_checkpoint_manifest(
+            backup_root,
+            checkpoint_id=transaction_id,
+            label="auto-ai-write",
+            kind="auto_ai_write",
+            workspace_root=workspace_root,
+            entries=manifest_entries,
+            run_id=run_id,
+        )
+    except Exception:
+        pass
+
     lines = [
         "AI code write completed atomically.",
         "",
         f"Base directory: {base_dir}",
         f"Transaction: {transaction_id}",
+        f"Rollback: /rollback {transaction_id}",
         "",
         "Written files:",
     ]

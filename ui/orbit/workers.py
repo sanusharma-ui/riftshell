@@ -122,6 +122,8 @@ class FileWriteWorker(QThread):
         current_dir,
         expected_snapshots=None,
         parent=None,
+        *,
+        run_id: str = "",
     ):
         super().__init__(parent)
         self.files = files
@@ -129,6 +131,7 @@ class FileWriteWorker(QThread):
         self.allow_outside_workspace = allow_outside_workspace
         self.current_dir = current_dir
         self.expected_snapshots = expected_snapshots
+        self.run_id = run_id
 
     def run(self):
         try:
@@ -138,6 +141,7 @@ class FileWriteWorker(QThread):
                 self.allow_outside_workspace,
                 self.current_dir,
                 self.expected_snapshots,
+                run_id=self.run_id,
             )
         except Exception as exc:
             result = WriteResult(output=f"File update failed: {exc}", success=False)

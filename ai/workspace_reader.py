@@ -12,6 +12,7 @@ IGNORED_DIRECTORIES = {
     ".codex",
     ".idea",
     ".pytest_cache",
+    ".riftshell_state",
     ".venv",
     ".vscode",
     "__pycache__",

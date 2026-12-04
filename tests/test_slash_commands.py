@@ -231,42 +231,53 @@ class SlashTerminalUITests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication(["slash-ui-tests", "-platform", "offscreen"])
 
     def test_slash_chip_tab_completion_and_fix_routing_in_window(self):
-        with patch("ui.main_window.native_dependency_error", return_value="no native"), patch(
-            "ui.main_window.UpdateController"
-        ) as fake_updater:
-            fake_updater.return_value.check = Mock()
-            window = MainWindow()
-        try:
-            session = window.current_session()
-            self.assertIn("/health", slash_completion_names())
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            with patch("ui.main_window.native_dependency_error", return_value="no native"), patch(
+                "ui.main_window.UpdateController"
+            ) as fake_updater, patch(
+                "ai.runtime.state_store.RunStateStore",
+                side_effect=lambda *_a, **_kw: Mock(
+                    start_run=Mock(return_value="run_test_ui"),
+                    record_step_planned=Mock(),
+                    record_step_observed=Mock(),
+                    finish_run=Mock(),
+                ),
+            ):
+                fake_updater.return_value.check = Mock()
+                window = MainWindow()
+                try:
+                    session = window.current_session()
+                    session.shell.ctx.cwd = tmp_root
+                    self.assertIn("/health", slash_completion_names())
 
-            # Typing `/hea` + Tab completes `/health` and activates `/ SYSTEM` chip
-            session.input.setText("/hea")
-            tab_event = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_Tab, Qt.NoModifier, "\t")
-            session.input.keyPressEvent(tab_event)
-            self.assertEqual(session.input.text(), "/health")
-            self.assertFalse(session.orbit_chip.isHidden())
-            self.assertEqual(session.orbit_chip.text(), "/ SYSTEM")
-            self.assertEqual(session.prompt_glyph.text(), "/")
+                    # Typing `/hea` + Tab completes `/health` and activates `/ SYSTEM` chip
+                    session.input.setText("/hea")
+                    tab_event = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_Tab, Qt.NoModifier, "\t")
+                    session.input.keyPressEvent(tab_event)
+                    self.assertEqual(session.input.text(), "/health")
+                    self.assertFalse(session.orbit_chip.isHidden())
+                    self.assertEqual(session.orbit_chip.text(), "/ SYSTEM")
+                    self.assertEqual(session.prompt_glyph.text(), "/")
 
-            # Executing `/health` writes diagnostic report to terminal console
-            self.assertTrue(session.run_command())
-            self.assertIn("RiftShell System Health Report", session.console.toPlainText())
+                    # Executing `/health` writes diagnostic report to terminal console
+                    self.assertTrue(session.run_command())
+                    self.assertIn("RiftShell System Health Report", session.console.toPlainText())
 
-            # Simulate a failed command and run `/fix` -> opens Orbit and submits diagnostic prompt
-            session.last_command = "pytest tests/test_broken.py"
-            session.last_exit_code = 1
-            session.shell.ctx.last_output = "E   ZeroDivisionError: division by zero"
-            with patch.object(window.orbit, "_start_planning") as start_planning:
-                session.input.setText("/fix")
-                self.assertTrue(session.run_command())
-                self.assertFalse(window._right_collapsed)
-                start_planning.assert_called_once()
-                self.assertIn("ZeroDivisionError", window.orbit.task.objective)
-        finally:
-            window.orbit.stop_task()
-            window.close()
-            window.deleteLater()
+                    # Simulate a failed command and run `/fix` -> opens Orbit and submits diagnostic prompt
+                    session.last_command = "pytest tests/test_broken.py"
+                    session.last_exit_code = 1
+                    session.shell.ctx.last_output = "E   ZeroDivisionError: division by zero"
+                    with patch.object(window.orbit, "_start_planning") as start_planning:
+                        session.input.setText("/fix")
+                        self.assertTrue(session.run_command())
+                        self.assertFalse(window._right_collapsed)
+                        start_planning.assert_called_once()
+                        self.assertIn("ZeroDivisionError", window.orbit.task.objective)
+                finally:
+                    window.orbit.stop_task()
+                    window.close()
+                    window.deleteLater()
 
 
 if __name__ == "__main__":

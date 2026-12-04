@@ -975,6 +975,7 @@ class MainWindow(QMainWindow):
                     session.shell.ctx.cwd,
                     expected_snapshots,
                     self,
+                    run_id=getattr(task, "run_id", "") if task else "",
                 )
                 self._orbit_write_worker.result_ready.connect(self.orbit.show_write_result)
                 self._orbit_write_worker.finished.connect(self._clear_orbit_write_worker)

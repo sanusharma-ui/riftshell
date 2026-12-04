@@ -98,6 +98,13 @@ SLASH_SPECS: tuple[SlashCommandSpec, ...] = (
         category="Diagnostics & Telemetry",
     ),
     SlashCommandSpec(
+        name="runs",
+        aliases=("run",),
+        summary="Inspect durable SQLite WAL agent run history and step-by-step timelines.",
+        usage="/runs [count | <run_id>]",
+        category="Diagnostics & Telemetry",
+    ),
+    SlashCommandSpec(
         name="audit",
         aliases=(),
         summary="Inspect and cryptographically verify the SHA-256 hash-chained security audit log.",
@@ -107,15 +114,15 @@ SLASH_SPECS: tuple[SlashCommandSpec, ...] = (
     SlashCommandSpec(
         name="checkpoint",
         aliases=("checkpoints",),
-        summary="List workspace atomic backup transactions (Time-Travel snapshot history).",
-        usage="/checkpoint [list]",
+        summary="List or create cryptographic SHA-256 workspace checkpoints (Time-Travel snapshots).",
+        usage="/checkpoint [list | create [label] [paths...]]",
         category="Security & Checkpoints",
     ),
     SlashCommandSpec(
         name="rollback",
         aliases=(),
-        summary="Inspect recoverable backup snapshots for atomic workspace rollback.",
-        usage="/rollback [list]",
+        summary="Atomically restore workspace files from a SHA-256 checkpoint with conflict detection.",
+        usage="/rollback [list | latest | <id>] [--force]",
         category="Security & Checkpoints",
     ),
     SlashCommandSpec(
@@ -264,6 +271,7 @@ class SlashCommandRouter:
             "health": self._handle_health,
             "fix": lambda a, c: self._handle_fix(raw_args, c),
             "trace": self._handle_trace,
+            "runs": self._handle_runs,
             "audit": self._handle_audit,
             "checkpoint": self._handle_checkpoint,
             "rollback": self._handle_rollback,
@@ -580,43 +588,132 @@ class SlashCommandRouter:
                 lines.append(f"  [malformed entry] {raw[:80]}")
         return SlashOutcome(output="\n".join(lines), success=chain_report.valid)
 
-    def _list_backup_transactions(self, workspace_root: Path) -> list[tuple[str, int]]:
-        backups_dir = workspace_root / ".ai_backups"
-        if not backups_dir.is_dir():
-            return []
-        entries: list[tuple[str, int]] = []
-        for child in sorted(backups_dir.iterdir(), key=lambda p: p.name, reverse=True):
-            if child.is_dir():
-                file_count = sum(1 for f in child.rglob("*") if f.is_file())
-                entries.append((child.name, file_count))
-        return entries
-
     def _handle_checkpoint(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
-        txs = self._list_backup_transactions(ctx.workspace_root)
-        if not txs:
+        from ai.checkpoints import CheckpointManager
+
+        mgr = CheckpointManager(ctx.workspace_root)
+        if args and args[0].lower() != "list":
+            sub = args[0].lower()
+            if sub in {"create", "new", "save"}:
+                rest = args[1:]
+                label = rest[0] if rest else "manual-snapshot"
+                paths = rest[1:] if len(rest) > 1 else []
+            else:
+                label = args[0]
+                paths = args[1:]
+            res = mgr.create_manual_checkpoint(label=label, paths=paths, current_dir=ctx.cwd)
+            return SlashOutcome(output=res.output, success=res.success)
+
+        records = mgr.list_checkpoints()
+        if not records:
             return SlashOutcome(
                 output=(
                     f"No workspace backup checkpoints found under {ctx.workspace_root / '.ai_backups'}.\n"
-                    "Approved Orbit file edits automatically create atomic backup transactions here."
+                    "Create a snapshot anytime with `/checkpoint create <label>`, or approve an Orbit edit."
                 )
             )
-        lines = [f"Workspace Backup Checkpoints ({len(txs)} transaction(s)):", ""]
-        for tx_id, count in txs[:20]:
-            lines.append(f"  - {tx_id}  ({count} backed-up file{'s' if count != 1 else ''})")
+        lines = [f"Workspace Time-Travel Checkpoints ({len(records)} transaction(s)):", ""]
+        for rec in records[:20]:
+            state_badge = " [ROLLED BACK]" if rec.rolled_back else ""
+            kind_badge = "manual" if rec.kind == "manual" else "auto-ai"
+            lines.append(
+                f"  - {rec.checkpoint_id}  [{kind_badge:<7}]  {rec.label}  "
+                f"({rec.file_count} file{'s' if rec.file_count != 1 else ''}){state_badge}"
+            )
+        lines.append("")
+        lines.append("Create snapshot: `/checkpoint create <label> [paths...]` · Restore: `/rollback latest`")
         return SlashOutcome(output="\n".join(lines))
 
     def _handle_rollback(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
-        txs = self._list_backup_transactions(ctx.workspace_root)
-        if not txs:
-            return SlashOutcome(output="No backup transactions available to roll back in this workspace.")
-        lines = [
-            f"Available Atomic Backup Transactions ({len(txs)}):",
-            "",
-        ]
-        for tx_id, count in txs[:15]:
-            lines.append(f"  - {tx_id}  ({count} file{'s' if count != 1 else ''}) -> .ai_backups/{tx_id}")
+        from ai.checkpoints import CheckpointManager
+
+        mgr = CheckpointManager(ctx.workspace_root)
+        clean_args = [a for a in args if a.lower() not in {"--force", "-f"}]
+        force = len(clean_args) != len(args)
+
+        if not clean_args or clean_args[0].lower() == "list":
+            records = mgr.list_checkpoints()
+            if not records:
+                return SlashOutcome(output="No backup transactions available to roll back in this workspace.")
+            lines = [
+                f"Available Time-Travel Checkpoints ({len(records)}):",
+                "",
+            ]
+            for rec in records[:15]:
+                state_badge = " [ROLLED BACK]" if rec.rolled_back else ""
+                lines.append(
+                    f"  - {rec.checkpoint_id}  ({rec.file_count} file{'s' if rec.file_count != 1 else ''}) "
+                    f"[{rec.label}]{state_badge}"
+                )
+            lines.append("")
+            lines.append("Restore with: `/rollback latest` or `/rollback <checkpoint_id> [--force]`")
+            return SlashOutcome(output="\n".join(lines))
+
+        selector = clean_args[0]
+        res = mgr.rollback(selector, force=force)
+        return SlashOutcome(output=res.output, success=res.success)
+
+    def _handle_runs(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
+        from ai.runtime.state_store import RunStateStore
+
+        store = RunStateStore(ctx.workspace_root)
+        if args:
+            try:
+                limit = max(1, min(100, int(args[0])))
+            except ValueError:
+                run = store.get_run(args[0])
+                if run is None:
+                    return SlashOutcome(
+                        output=f"No durable run matching '{args[0]}'. Run `/runs` to list recent runs.",
+                        success=False,
+                    )
+                taint_info = (
+                    f"level={run.taint_level} ({run.taint_summary})"
+                    if run.taint_level > 0
+                    else "clean (level 0)"
+                )
+                lines = [
+                    f"Durable Agent Run `{run.run_id}`  [{run.status.upper()}]",
+                    "------------------------------------------------------------",
+                    f"  Objective : {run.objective}",
+                    f"  Mode      : {run.mode_name} (steps: {run.steps_completed}/{run.max_steps})",
+                    f"  Directory : {run.cwd or ctx.workspace_root}",
+                    f"  Taint     : {taint_info}",
+                    f"  Created   : {run.created_at[:19].replace('T', ' ')}",
+                ]
+                if run.steps:
+                    lines.append("")
+                    lines.append("Step Timeline:")
+                    for s in run.steps:
+                        target = s.command or s.tool_name or (", ".join(s.files) if s.files else s.message[:60])
+                        verdict = (
+                            "OK" if s.success is True else ("FAIL" if s.success is False else s.status.upper())
+                        )
+                        lines.append(
+                            f"  Step {s.step_index:>2} [{verdict:<7}] {s.action_type:<10} | {target}"
+                        )
+                else:
+                    lines.append("  (No tool/shell execution steps recorded; answered directly or stopped early.)")
+                return SlashOutcome(output="\n".join(lines))
+        else:
+            limit = 15
+
+        runs = store.list_runs(limit=limit)
+        if not runs:
+            return SlashOutcome(
+                output="No durable Orbit agent runs recorded in `.riftshell_state/runtime.sqlite3` yet."
+            )
+        lines = [f"Durable Orbit Agent Runs (latest {len(runs)}):", ""]
+        for r in runs:
+            ts = r.created_at[:19].replace("T", " ")
+            taint_tag = f" !TAINT({r.taint_level})" if r.taint_level > 0 else ""
+            obj_preview = r.objective.replace("\n", " ")[:56]
+            lines.append(
+                f"  {ts}  {r.run_id:<28} [{r.status:<12}]{taint_tag}  "
+                f"steps={r.steps_completed}/{r.max_steps}  \"{obj_preview}\""
+            )
         lines.append("")
-        lines.append("Note: One-command SHA-256 `/rollback <tx_id>` restoration activates in Step 4.")
+        lines.append("Inspect a run's full step timeline with: `/runs <run_id>`")
         return SlashOutcome(output="\n".join(lines))
 
     def _handle_theme(self, args: list[str], ctx: SlashContext) -> SlashOutcome:

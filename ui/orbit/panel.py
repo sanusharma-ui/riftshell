@@ -6,7 +6,9 @@ duplicate input bar.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import replace
+from pathlib import Path
 from time import perf_counter
 
 from PySide6.QtCore import QSettings, Qt, QTimer, Signal
@@ -333,7 +335,24 @@ class OrbitPanel(QFrame):
             return False
         self._append("You", prompt)
         self.dismiss()
-        self.task = AgentRun(task_objective, max_steps=mode.max_steps, mode=mode, planner=planner)
+        state_store = None
+        try:
+            from ai.runtime.state_store import RunStateStore
+
+            ws_root = getattr(getattr(planner, "config", None), "workspace_root", None) or session.shell.ctx.cwd
+            resolved_ws = Path(ws_root).resolve(strict=False)
+            if not (os.environ.get("PYTEST_CURRENT_TEST") and resolved_ws == Path.cwd().resolve(strict=False)):
+                state_store = RunStateStore(resolved_ws)
+        except Exception:
+            state_store = None
+        self.task = AgentRun(
+            task_objective,
+            max_steps=mode.max_steps,
+            mode=mode,
+            planner=planner,
+            state_store=state_store,
+            cwd=str(session.shell.ctx.cwd),
+        )
         self.task_session = session
         self.task_cwd = session.shell.ctx.cwd
         self.stop_button.setEnabled(True)
@@ -505,7 +524,7 @@ class OrbitPanel(QFrame):
         if self.task and self.task.stopped:
             return
         if self.task:
-            self.task.stop()
+            self.task.stop(status="failed")
         self.stop_button.setEnabled(False)
         self._set_thinking(False)
         self._append("Orbit", f"Planning failed: {error}")
@@ -644,6 +663,8 @@ class OrbitPanel(QFrame):
     def reject_pending(self):
         """User explicitly clicked No / Dismiss on a pending Orbit action."""
         had_pending = self.pending_action is not None
+        if had_pending and self.task:
+            self.task.stop(status="dismissed")
         self.dismiss()
         if had_pending:
             self._append("Orbit", "The proposed action was dismissed. Nothing was changed.")

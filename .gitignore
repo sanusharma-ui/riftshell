@@ -25,6 +25,7 @@ htmlcov/
 .riftshell_ai_memory.json
 .sanushell_ai_memory.json
 .ai_backups/
+.riftshell_state/
 .riftshell_notes/
 logs/
 *.log
