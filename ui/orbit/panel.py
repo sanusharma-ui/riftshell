@@ -32,11 +32,17 @@ from ai.desktop_settings import (
     load_mode_preferences,
     resolve_active_workspace_root,
 )
+from ai.project_agent import classify_task, strip_task_prefix
 from ai.provider_runtime import PROVIDER_RUNTIME
 from ai.safety import SafetyPolicy
 from ui.input_router import pending_action_reply
-from ui.orbit.workers import OrbitWorker, PreviewWorker
+from ui.orbit.workers import OrbitWorker, PreviewWorker, ProjectAgentWorker
 from ui.widgets import _mw_attr, _paint_hud_brackets, animate_dialog_flip_open
+
+_ACTIVITY_ICONS = {
+    "phase": "◆", "read": "›", "search": "⌕", "think": "◈", "note": "•", "plan": "▦",
+    "step": "▶", "patch": "⚡", "write": "▪", "ok": "✓", "warn": "△", "error": "✕", "time": "◷",
+}
 
 
 class OrbitPanel(QFrame):
@@ -62,6 +68,17 @@ class OrbitPanel(QFrame):
         self.continue_timer = QTimer(self)
         self.continue_timer.setSingleShot(True)
         self.continue_timer.timeout.connect(self._continue_task)
+        # Project agent (explore -> roadmap -> approve -> patch) state
+        self._agent_worker: ProjectAgentWorker | None = None
+        self.pending_roadmap = None
+        self._agent_root = None
+        self._activity_index: int | None = None
+        self._activity_lines: list[str] = []
+        self._activity_rendered_count = 0
+        self._activity_header = ""
+        self._activity_timer = QTimer(self)
+        self._activity_timer.setSingleShot(True)
+        self._activity_timer.timeout.connect(self._flush_activity)
 
         heading = QLabel("◈  ORBIT AI COPILOT")
         heading.setObjectName("sectionTitle")
@@ -210,6 +227,7 @@ class OrbitPanel(QFrame):
             and not self.continue_timer.isActive()
             and self._preview_worker is None
             and not (self.worker is not None and self.worker.isRunning())
+            and not (self._agent_worker is not None and self._agent_worker.isRunning())
         )
 
     def paintEvent(self, event):
@@ -338,6 +356,13 @@ class OrbitPanel(QFrame):
             self.status.setText("Orbit is busy with the current step. Wait a moment or click Stop.")
             return False
 
+        if self.pending_roadmap is not None:
+            decision = pending_action_reply(prompt)
+            if decision in {"approve", "reject"}:
+                self._append("You", prompt)
+                self.approve() if decision == "approve" else self.reject_pending()
+                return True
+
         if self.pending_action:
             decision = pending_action_reply(prompt)
             if decision == "approve":
@@ -385,7 +410,171 @@ class OrbitPanel(QFrame):
         self._start_planning(execute=is_execute)
         return True
 
+    # ------------------------------------------------------------------ project agent
+    def _start_project_agent(self, session, planner, task: str, kind: str, roadmap=None):
+        config = getattr(planner, "config", None)
+        raw_ws = getattr(config, "workspace_root", None) or session.shell.ctx.cwd
+        try:
+            root = planner.effective_workspace_root(session.shell.ctx.cwd)
+        except Exception:
+            root = resolve_active_workspace_root(raw_ws, session.shell.ctx.cwd)
+        self._agent_root = root
+        self.task_session = session
+        self.task_cwd = session.shell.ctx.cwd
+        headline = {
+            "change": "Working on your project task",
+            "analyze": "Reading your project",
+            "implement": "Implementing the approved roadmap",
+        }[kind]
+        self._begin_activity(f"**{headline}** · `{root}`")
+        self.status.setText(f"{headline}…")
+        self._set_pending_approval(False)
+        self._set_thinking(True)
+        self.stop_button.setEnabled(True)
+        worker = ProjectAgentWorker(
+            planner,
+            root=root,
+            current_dir=session.shell.ctx.cwd,
+            task=task,
+            kind=kind,
+            roadmap_path=getattr(roadmap, "json_path", "") if roadmap else "",
+            allow_outside_workspace=bool(getattr(config, "allow_outside_workspace", False)),
+            parent=self,
+        )
+        worker.event.connect(self._on_agent_event)
+        worker.roadmap_ready.connect(self._on_roadmap_ready)
+        worker.answer_ready.connect(self._on_agent_answer)
+        worker.report_ready.connect(self._on_agent_report)
+        worker.failed.connect(self._on_agent_failed)
+        worker.finished.connect(lambda w=worker: self._agent_finished(w))
+        self._agent_worker = worker
+        worker.start()
+
+    def _begin_activity(self, header: str):
+        self._finish_stream()
+        self._activity_header = header
+        self._activity_lines = []
+        self._activity_rendered_count = 0
+        self.messages.append(("Orbit", header))
+        self._activity_index = len(self.messages) - 1
+        self._render_conversation()
+
+    def _on_agent_event(self, kind: str, text: str):
+        if self.sender() is not self._agent_worker:
+            return
+        icon = _ACTIVITY_ICONS.get(kind, "·")
+        line = f"{icon} {text}"
+        if kind in {"phase", "step"}:
+            line = f"**{icon} {text}**"
+        self._activity_lines.append(line)
+        if kind != "time":
+            plain = f"{icon} {text}".replace("`", "")
+            self.status.setText(plain[:180])
+            self.footer_hint.setText(plain[:70])
+        if not self._activity_timer.isActive():
+            self._activity_timer.start(100)
+
+    def _flush_activity(self):
+        if self._activity_index is None or self._activity_index >= len(self.messages):
+            return
+        lines = self._activity_lines
+        if len(lines) == self._activity_rendered_count:
+            return
+        self._activity_rendered_count = len(lines)
+        hidden = max(0, len(lines) - 45)
+        visible = lines[hidden:]
+        body = "\n\n".join(([f"_… {hidden} earlier events_"] if hidden else []) + visible)
+        self.messages[self._activity_index] = ("Orbit", f"{self._activity_header}\n\n{body}")
+        self._last_rendered_count = 0
+        self._render_conversation()
+
+    def _end_activity(self):
+        self._activity_timer.stop()
+        self._flush_activity()
+        self._activity_index = None
+        self.footer_hint.setText("◈  Prefix @orbit or @o in command bar")
+
+    def _agent_finished(self, worker):
+        if self._agent_worker is worker:
+            self._agent_worker = None
+            self._set_thinking(False)
+            if self.pending_roadmap is None:
+                self.stop_button.setEnabled(False)
+        worker.deleteLater()
+
+    def _on_roadmap_ready(self, roadmap):
+        if self.sender() is not self._agent_worker:
+            return
+        self._end_activity()
+        self.pending_roadmap = roadmap
+        self._stream(
+            "Orbit",
+            f"{roadmap.to_markdown()}\n---\nSaved: `{roadmap.md_path}`\n\n"
+            "Approve to implement this roadmap step by step with small patches (backups are automatic), "
+            "or Dismiss to cancel. You can also edit the saved roadmap file before approving.",
+        )
+        self.status.setText("Review the roadmap, then approve to implement it.")
+        self.approve_button.setText("✓  Approve roadmap")
+        self._set_pending_approval(
+            True,
+            f"Implement roadmap:  {roadmap.title} ({len(roadmap.steps)} steps)",
+            "Patches are applied step by step with automatic backups · /rollback available",
+        )
+
+    def _on_agent_answer(self, answer: str):
+        if self.sender() is not self._agent_worker:
+            return
+        self._end_activity()
+        if self.task:
+            self.task.stop()
+        self.stop_button.setEnabled(False)
+        self._stream("Orbit", answer)
+        self.status.setText("Ready for your next @orbit question or task.")
+        self._remember_agent_turn(answer)
+
+    def _on_agent_report(self, report):
+        if self.sender() is not self._agent_worker:
+            return
+        self._end_activity()
+        if self.task:
+            self.task.stop(status="completed" if not report.failed_steps else "failed")
+        self.stop_button.setEnabled(False)
+        self._stream("Orbit", report.text)
+        self.status.setText(
+            "Roadmap implemented." if not report.failed_steps else "Roadmap finished with some problems — see details."
+        )
+        self._remember_agent_turn(report.text)
+
+    def _on_agent_failed(self, error: str):
+        if self.sender() is not self._agent_worker:
+            return
+        self._end_activity()
+        if self.task:
+            self.task.stop(status="failed" if error != "Stopped." else "stopped")
+        self.stop_button.setEnabled(False)
+        self._stream("Orbit", f"Task stopped: {error}" if error != "Stopped." else "Stopped. No further changes will be made.")
+        self.status.setText("Ready for your next @orbit question or task.")
+
+    def _remember_agent_turn(self, text: str):
+        memory = getattr(self.planner, "memory", None)
+        if memory is not None:
+            try:
+                memory.add("assistant", text[:2000])
+            except Exception:
+                pass
+
     def _start_planning(self, execute: bool = False):
+        if not execute and self.task and self.task_session:
+            agent_kind = classify_task(self.task.objective)
+            if agent_kind is not None:
+                planner = self._ensure_planner(self.task_session)
+                self._start_project_agent(
+                    self.task_session,
+                    planner,
+                    strip_task_prefix(self.task.objective),
+                    agent_kind,
+                )
+                return
         self.status.setText("Thinking with conversation and workspace context…")
         self._set_pending_approval(False)
         self._set_thinking(True)
@@ -651,6 +840,26 @@ class OrbitPanel(QFrame):
         self.stream_index += len(chunk)
 
     def approve(self):
+        if self.pending_roadmap is not None:
+            roadmap = self.pending_roadmap
+            session = self.task_session or self.session_provider()
+            if session is None:
+                self.pending_roadmap = None
+                self.approve_button.setText("✓  Approve & run")
+                self._set_pending_approval(False)
+                self._append("Orbit", "The workspace session is no longer available.")
+                return
+            if self.task_cwd is not None and session.shell.ctx.cwd != self.task_cwd:
+                self.stop_task()
+                self._append("Orbit", "The task directory changed after review. Please request a fresh roadmap.")
+                return
+            self.pending_roadmap = None
+            self.approve_button.setText("✓  Approve & run")
+            self._set_pending_approval(False)
+            planner = self._ensure_planner(session)
+            self._append("Orbit", f"Approved. Implementing `{roadmap.title}` step by step.")
+            self._start_project_agent(session, planner, roadmap.task, "implement", roadmap=roadmap)
+            return
         if self.pending_action:
             action = self.pending_action
             snapshots = self.pending_snapshots
@@ -689,6 +898,11 @@ class OrbitPanel(QFrame):
     def reject_pending(self):
         """User explicitly clicked No / Dismiss on a pending Orbit action."""
         had_pending = self.pending_action is not None
+        if self.pending_roadmap is not None:
+            self.pending_roadmap = None
+            self.dismiss()
+            self._append("Orbit", "Roadmap dismissed. Nothing was changed (the roadmap file is kept for reference).")
+            return
         if had_pending and self.task:
             self.task.stop(status="dismissed")
         self.dismiss()
@@ -701,12 +915,19 @@ class OrbitPanel(QFrame):
         self.stop_button.setEnabled(False)
         self.pending_action = None
         self.pending_snapshots = None
+        self.pending_roadmap = None
         self.approve_button.setText("✓  Approve & run")
         self._set_pending_approval(False)
         self.status.setText("Type @orbit <question> in the command bar to ask Orbit.")
 
     def stop_task(self):
         self.continue_timer.stop()
+        if self._agent_worker is not None:
+            # Detach immediately so the user can continue; the thread exits at its next checkpoint.
+            self._agent_worker.stop()
+            self._agent_worker = None
+            self._end_activity()
+            self._append("Orbit", "Stopped. Files already saved keep their backups; no further patches will be applied.")
         self.dismiss()
         if self.executing and self.task_session and self.task_session.is_busy:
             self.task_session.request_cancel()

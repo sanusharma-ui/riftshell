@@ -69,6 +69,57 @@ class OrbitWorker(QThread):
             )
 
 
+class ProjectAgentWorker(QThread):
+    """Runs the project agent (explore -> roadmap, or implement an approved roadmap) off the UI thread."""
+
+    event = Signal(str, str)          # (kind, text) live activity
+    roadmap_ready = Signal(object)    # Roadmap awaiting approval
+    answer_ready = Signal(str)        # analysis answer (markdown)
+    report_ready = Signal(object)     # AgentReport after implementation
+    failed = Signal(str)
+
+    def __init__(self, planner, *, root, current_dir, task: str, kind: str, roadmap_path: str = "",
+                 allow_outside_workspace: bool = False, parent=None):
+        super().__init__(parent)
+        self.planner = planner
+        self.root = root
+        self.current_dir = current_dir
+        self.task_text = task
+        self.kind = kind  # "change" | "analyze" | "implement"
+        self.roadmap_path = roadmap_path
+        self.allow_outside_workspace = allow_outside_workspace
+        self.stopped = False
+
+    def stop(self):
+        self.stopped = True
+
+    def run(self):
+        from ai.project_agent import AgentCancelled, ProjectAgent
+
+        started = perf_counter()
+        agent = ProjectAgent(
+            self.planner,
+            root=self.root,
+            current_dir=self.current_dir,
+            emit=self.event.emit,
+            cancelled=lambda: self.stopped,
+            allow_outside_workspace=self.allow_outside_workspace,
+        )
+        try:
+            if self.kind == "implement":
+                self.report_ready.emit(agent.implement(self.roadmap_path))
+            elif self.kind == "change":
+                self.roadmap_ready.emit(agent.build_roadmap(self.task_text))
+            else:
+                self.answer_ready.emit(agent.answer(self.task_text))
+        except AgentCancelled:
+            self.failed.emit("Stopped.")
+        except Exception as exc:
+            self.failed.emit(str(exc))
+        finally:
+            PROVIDER_RUNTIME.record("project_agent", kind=self.kind, elapsed_seconds=perf_counter() - started)
+
+
 class ToolWorker(QThread):
     result_ready = Signal(object)
     failed = Signal(str)

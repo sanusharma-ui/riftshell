@@ -603,7 +603,7 @@ class MainWindow(QMainWindow):
 
     def close_session(self, session: TerminalSession):
         if session is self.orbit.task_session:
-            if self.orbit.executing or self.orbit.worker and self.orbit.worker.isRunning():
+            if self.orbit.executing or not self.orbit.can_accept_input:
                 QMessageBox.warning(
                     self,
                     "Orbit task in progress",
