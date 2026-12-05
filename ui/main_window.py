@@ -220,6 +220,9 @@ class MainWindow(QMainWindow):
         self.orbit = OrbitPanel(self.current_session)
         self.orbit.setMinimumWidth(330)
         self.orbit.action_requested.connect(self._run_orbit_action)
+        self.orbit.output_ready.connect(self._show_orbit_output)
+        self.orbit.activity_posted.connect(self._show_orbit_activity)
+        self.orbit.stream_status.connect(self._show_orbit_stream_status)
         self.orbit.collapse_requested.connect(lambda: self.set_right_collapsed(True))
         self.orbit.approval_state_changed.connect(self._on_orbit_approval_state_changed)
 
@@ -557,14 +560,13 @@ class MainWindow(QMainWindow):
         session.input.setFocus()
 
     def _on_session_orbit_prompt(self, session: TerminalSession, prompt: str):
-        if self._right_collapsed:
-            self.set_right_collapsed(False)
         self.orbit.submit_prompt(prompt, session=session)
 
     def _on_session_orbit_focus(self):
-        self.set_right_collapsed(False)
-        self.orbit.status.setText("Type your question after @orbit and press Enter.")
         if session := self.current_session():
+            if hasattr(session, "_settle_to_bottom"):
+                session._settle_to_bottom()
+            session.append_system("Type your question or task after @orbit and press Enter.")
             session.input.setFocus()
 
     def _on_session_orbit_decision(self, decision: str):
@@ -575,8 +577,6 @@ class MainWindow(QMainWindow):
 
     def _on_orbit_approval_state_changed(self, active: bool, headline: str, detail: str):
         self._pending_approval_state = (active, headline, detail)
-        if active and self._right_collapsed:
-            self.set_right_collapsed(False)
         self._sync_session_approval_bars()
 
     def _sync_session_approval_bars(self):
@@ -937,10 +937,62 @@ class MainWindow(QMainWindow):
     def toggle_orbit(self):
         self.set_right_collapsed(not self._right_collapsed)
 
+    def _show_orbit_stream_status(self, text: str):
+        if not text:
+            return
+        self.status_label.setText(text)
+        session = getattr(self.orbit, "task_session", None) or self.current_session()
+        if (
+            session is not None
+            and self.tabs.indexOf(session) >= 0
+            and hasattr(session, "orbit_drawer")
+            and not session.orbit_drawer.isHidden()
+        ):
+            session.orbit_drawer.set_stream_status(text)
+
+    def _show_orbit_activity(self, session, kind: str, text: str):
+        """Route live Orbit instructions and +/- code diffs into the main-screen collapsible drawer."""
+        if self.tabs.indexOf(session) < 0:
+            return
+        if hasattr(session, "_settle_to_bottom"):
+            session._settle_to_bottom()
+        if hasattr(session, "console_stack") and hasattr(session, "console") and not session.is_busy:
+            session.console_stack.setCurrentWidget(session.console)
+        drawer = getattr(session, "orbit_drawer", None)
+        if drawer is not None:
+            if kind == "start":
+                drawer.reset_run(text)
+            elif kind == "plan_ready":
+                drawer.finish_run("ROADMAP", text)
+                drawer.set_expanded(False)
+            elif kind == "done_run":
+                drawer.finish_run("DONE", text)
+            elif kind == "fail_run":
+                drawer.finish_run("STOPPED", text)
+            else:
+                drawer.add_event(kind, text)
+            return
+        theme = session._theme()
+        color = {
+            "phase": theme.accent,
+            "step": theme.accent,
+            "ok": theme.success,
+            "write": theme.success,
+            "patch": theme.accent_alt,
+            "plan": theme.accent,
+            "warn": theme.error,
+            "error": theme.error,
+        }.get(kind, theme.muted)
+        session.append_html(text.replace("`", ""), color, "◈")
+
     def _show_orbit_output(self, session, text):
-        """Optional helper for explicit terminal output consumers (not auto-mirrored)."""
+        """Render Orbit responses, roadmaps, and completion reports on the main terminal screen."""
         if self.tabs.indexOf(session) >= 0:
-            session.append_html(text, session._theme().text, "Orbit")
+            if hasattr(session, "_settle_to_bottom"):
+                session._settle_to_bottom()
+            if hasattr(session, "console_stack") and hasattr(session, "console") and not session.is_busy:
+                session.console_stack.setCurrentWidget(session.console)
+            session.append_html(text, session._theme().text, "◈ Orbit")
 
     def _run_orbit_action(self, action, approval_granted: bool = False, expected_snapshots=None):
         if session := self.orbit.task_session:

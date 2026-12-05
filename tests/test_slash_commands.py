@@ -271,7 +271,7 @@ class SlashTerminalUITests(unittest.TestCase):
                     with patch.object(window.orbit, "_start_planning") as start_planning:
                         session.input.setText("/fix")
                         self.assertTrue(session.run_command())
-                        self.assertFalse(window._right_collapsed)
+                        self.assertTrue(window._right_collapsed)
                         start_planning.assert_called_once()
                         self.assertIn("ZeroDivisionError", window.orbit.task.objective)
                 finally:

@@ -891,6 +891,7 @@ class AgentPlanner(LocalFallbackMixin):
         conversation: bool = False,
         max_output_tokens: int | None = None,
         tools: tuple[ToolSpec, ...] = (),
+        think: bool | None = None,
     ) -> ProviderTurnResult:
         self._ensure_provider(provider)
         tokens = max_output_tokens or self.mode.output_tokens
@@ -924,6 +925,12 @@ class AgentPlanner(LocalFallbackMixin):
                 setup_error=self._groq_setup_error,
             )
         if provider == "ollama":
+            env_think = os.getenv("OLLAMA_THINK", "").strip().lower()
+            resolved_think = (
+                (True if env_think in {"1", "true", "yes", "on"} else False)
+                if env_think in {"1", "true", "yes", "on", "0", "false", "no", "off"}
+                else (False if think is None else think)
+            )
             return call_ollama(
                 base_url=self._ollama_base_url,
                 model=self._ollama_model,
@@ -934,6 +941,9 @@ class AgentPlanner(LocalFallbackMixin):
                 tools=tools,
                 output_budget_message=budget_msg,
                 urlopen=urllib.request.urlopen,
+                think=resolved_think,
+                cancelled=self.cancelled,
+                on_progress=self.progress,
             )
         raise ValueError(f"Unsupported AI provider: {provider}")
 

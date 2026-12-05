@@ -6,6 +6,7 @@ duplicate input bar.
 """
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -41,13 +42,15 @@ from ui.widgets import _mw_attr, _paint_hud_brackets, animate_dialog_flip_open
 
 _ACTIVITY_ICONS = {
     "phase": "◆", "read": "›", "search": "⌕", "think": "◈", "note": "•", "plan": "▦",
-    "step": "▶", "patch": "⚡", "write": "▪", "ok": "✓", "warn": "△", "error": "✕", "time": "◷",
+    "step": "▶", "patch": "⚡", "diff": "⚡", "write": "▪", "ok": "✓", "warn": "△", "error": "✕", "time": "◷",
 }
 
 
 class OrbitPanel(QFrame):
     action_requested = Signal(object, bool, object)
     output_ready = Signal(object, str)
+    activity_posted = Signal(object, str, str)  # (session, kind, text)
+    stream_status = Signal(str)
     collapse_requested = Signal()
     approval_state_changed = Signal(bool, str, str)  # (active, headline, detail)
 
@@ -427,6 +430,7 @@ class OrbitPanel(QFrame):
             "implement": "Implementing the approved roadmap",
         }[kind]
         self._begin_activity(f"**{headline}** · `{root}`")
+        self.activity_posted.emit(session, "start", f"{headline} ({root})")
         self.status.setText(f"{headline}…")
         self._set_pending_approval(False)
         self._set_thinking(True)
@@ -462,7 +466,35 @@ class OrbitPanel(QFrame):
     def _on_agent_event(self, kind: str, text: str):
         if self.sender() is not self._agent_worker:
             return
+        session = self.task_session or self.session_provider()
+        if kind == "stream":
+            plain = text.replace("`", "")
+            self.status.setText(plain[:180])
+            self.footer_hint.setText(plain[:70])
+            self.stream_status.emit(plain[:140])
+            if session is not None:
+                self.activity_posted.emit(session, "stream", plain[:140])
+            return
         icon = _ACTIVITY_ICONS.get(kind, "·")
+        if kind == "diff":
+            try:
+                payload = json.loads(text)
+                rel = str(payload.get("path") or "file")
+                added = int(payload.get("added") or 0)
+                removed = int(payload.get("removed") or 0)
+                summary = f"Diff: {rel} (+{added} −{removed})"
+            except (TypeError, ValueError):
+                summary = "Diff updated"
+            line = f"{icon} {summary}"
+            self._activity_lines.append(line)
+            self.status.setText(line[:180])
+            self.footer_hint.setText(line[:70])
+            self.stream_status.emit(line[:140])
+            if session is not None:
+                self.activity_posted.emit(session, "diff", text)
+            if not self._activity_timer.isActive():
+                self._activity_timer.start(100)
+            return
         line = f"{icon} {text}"
         if kind in {"phase", "step"}:
             line = f"**{icon} {text}**"
@@ -471,6 +503,9 @@ class OrbitPanel(QFrame):
             plain = f"{icon} {text}".replace("`", "")
             self.status.setText(plain[:180])
             self.footer_hint.setText(plain[:70])
+            self.stream_status.emit(plain[:140])
+        if session is not None and kind != "time":
+            self.activity_posted.emit(session, kind, f"{icon} {text}")
         if not self._activity_timer.isActive():
             self._activity_timer.start(100)
 
@@ -506,6 +541,12 @@ class OrbitPanel(QFrame):
         if self.sender() is not self._agent_worker:
             return
         self._end_activity()
+        if session := (self.task_session or self.session_provider()):
+            self.activity_posted.emit(
+                session,
+                "plan_ready",
+                f"Roadmap ready: {roadmap.title} ({len(roadmap.steps)} steps)",
+            )
         self.pending_roadmap = roadmap
         self._stream(
             "Orbit",
@@ -514,6 +555,7 @@ class OrbitPanel(QFrame):
             "or Dismiss to cancel. You can also edit the saved roadmap file before approving.",
         )
         self.status.setText("Review the roadmap, then approve to implement it.")
+        self.stream_status.emit(self.status.text())
         self.approve_button.setText("✓  Approve roadmap")
         self._set_pending_approval(
             True,
@@ -525,17 +567,26 @@ class OrbitPanel(QFrame):
         if self.sender() is not self._agent_worker:
             return
         self._end_activity()
+        if session := (self.task_session or self.session_provider()):
+            self.activity_posted.emit(session, "done_run", "Answer ready")
         if self.task:
             self.task.stop()
         self.stop_button.setEnabled(False)
         self._stream("Orbit", answer)
         self.status.setText("Ready for your next @orbit question or task.")
+        self.stream_status.emit(self.status.text())
         self._remember_agent_turn(answer)
 
     def _on_agent_report(self, report):
         if self.sender() is not self._agent_worker:
             return
         self._end_activity()
+        if session := (self.task_session or self.session_provider()):
+            self.activity_posted.emit(
+                session,
+                "done_run" if not report.failed_steps else "fail_run",
+                "Roadmap implemented." if not report.failed_steps else "Completed with warnings",
+            )
         if self.task:
             self.task.stop(status="completed" if not report.failed_steps else "failed")
         self.stop_button.setEnabled(False)
@@ -543,17 +594,25 @@ class OrbitPanel(QFrame):
         self.status.setText(
             "Roadmap implemented." if not report.failed_steps else "Roadmap finished with some problems — see details."
         )
+        self.stream_status.emit(self.status.text())
         self._remember_agent_turn(report.text)
 
     def _on_agent_failed(self, error: str):
         if self.sender() is not self._agent_worker:
             return
         self._end_activity()
+        if session := (self.task_session or self.session_provider()):
+            self.activity_posted.emit(
+                session,
+                "fail_run",
+                "Stopped." if error == "Stopped." else f"Stopped: {error[:80]}",
+            )
         if self.task:
             self.task.stop(status="failed" if error != "Stopped." else "stopped")
         self.stop_button.setEnabled(False)
         self._stream("Orbit", f"Task stopped: {error}" if error != "Stopped." else "Stopped. No further changes will be made.")
         self.status.setText("Ready for your next @orbit question or task.")
+        self.stream_status.emit(self.status.text())
 
     def _remember_agent_turn(self, text: str):
         memory = getattr(self.planner, "memory", None)
@@ -596,6 +655,7 @@ class OrbitPanel(QFrame):
     def _show_provider_progress(self, message):
         if self.sender() is self.worker and self.task and not self.task.stopped:
             self.status.setText(message)
+            self.stream_status.emit(message[:140])
 
     def _planning_finished(self, worker):
         if self.worker is worker:
@@ -927,6 +987,8 @@ class OrbitPanel(QFrame):
             self._agent_worker.stop()
             self._agent_worker = None
             self._end_activity()
+            if session := (self.task_session or self.session_provider()):
+                self.activity_posted.emit(session, "fail_run", "Stopped.")
             self._append("Orbit", "Stopped. Files already saved keep their backups; no further patches will be applied.")
         self.dismiss()
         if self.executing and self.task_session and self.task_session.is_busy:
