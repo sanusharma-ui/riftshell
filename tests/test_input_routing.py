@@ -123,14 +123,15 @@ class UnifiedSingleInputUITests(unittest.TestCase):
             with patch.object(window.orbit, "_start_planning") as start_planning:
                 session.input.setText("@orbit explain this workspace")
                 self.assertTrue(session.run_command())
-                self.assertFalse(window._right_collapsed)
+                # Keep user on the main screen without force-opening the side panel
+                self.assertTrue(window._right_collapsed)
                 start_planning.assert_called_once()
                 self.assertEqual(window.orbit.task.objective, "explain this workspace")
 
-            # Orbit reply renders ONLY in OrbitPanel, never mirrored into TerminalSession.console
+            # Orbit reply & live instructions render directly on the main terminal screen
             window.orbit._show_plan(AgentAction("respond", "Orbit exclusive answer 42."))
             self.assertIn("Orbit exclusive answer 42.", window.orbit.conversation.toPlainText())
-            self.assertNotIn("Orbit exclusive answer 42.", session.console.toPlainText())
+            self.assertIn("Orbit exclusive answer 42.", session.console.toPlainText())
         finally:
             window.orbit.stop_task()
             window.close()

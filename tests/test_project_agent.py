@@ -375,3 +375,208 @@ def test_orbit_panel_roadmap_approval_flow(tmp_path, monkeypatch):
     panel.close()
     panel.deleteLater()
     app.processEvents()
+
+
+def test_ollama_no_duplicate_system_and_bucketed_num_ctx_and_think_retry():
+    class _Resp:
+        def __init__(self, payload: dict):
+            self._data = json.dumps(payload).encode("utf-8")
+
+        def read(self):
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    payloads: list[dict] = []
+
+    def fake_urlopen(req, timeout=30):
+        body = json.loads(req.data.decode("utf-8"))
+        payloads.append(body)
+        if "think" in body:
+            raise urllib.error.HTTPError(
+                req.full_url, 400, "Bad Request", {}, io.BytesIO(b'{"error": "unknown field think"}'),
+            )
+        return _Resp({"response": "fast qwen reply"})
+
+    turn = call_ollama(
+        base_url="https://t4.ngrok-free.dev",
+        model="qwen3:8b",
+        timeout=30,
+        prompt="SYSTEM RULES\n\nUser request:\nhello",
+        conversation=True,
+        max_output_tokens=8192,
+        think=False,
+        urlopen=fake_urlopen,
+    )
+    assert turn.text == "fast qwen reply"
+    assert len(payloads) == 2
+    assert "system" not in payloads[0]
+    assert payloads[0]["think"] is False
+    assert "think" not in payloads[1]
+    assert payloads[1]["keep_alive"] == "15m"
+    # High mode output_tokens=8192 with small prompt snaps cleanly to 8192 bucket (no KV thrashing)
+    assert payloads[1]["options"]["num_ctx"] == 8192
+
+
+def test_ollama_project_agent_budget_symbol_prefetch_think_and_unified_diff(tmp_path):
+    root = _project(tmp_path)
+    lines = [f"# line {i}" for i in range(1, 350)]
+    lines[240] = "def calculate_tax(amount):\n    return amount * 0.1"
+    (root / "billing.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    class _OllamaPlanner:
+        def __init__(self, replies):
+            self.replies = list(replies)
+            self.calls: list[dict] = []
+            self.mode = _Mode()
+            self.provider_runtime = ProviderRuntime()
+
+        def _provider_sequence(self):
+            return ["ollama"]
+
+        def _provider_key(self, provider):
+            return self.provider_runtime.key(provider, "", "qwen3:8b")
+
+        def _call_provider_turn(self, provider, prompt, *, conversation=False, max_output_tokens=None, tools=(), think=None):
+            self.calls.append({"prompt": prompt, "think": think, "max_output_tokens": max_output_tokens})
+            return ProviderTurnResult(text=self.replies.pop(0))
+
+    # Unified diff fallback & think=False fast pass vs think=True repair pass
+    bad_patch = "billing.py\n<<<<<<< SEARCH\ndef missing():\n    pass\n=======\npass\n>>>>>>> REPLACE\n"
+    unified_fix = (
+        "--- a/billing.py\n+++ b/billing.py\n"
+        "@@ -240,2 +240,2 @@\n"
+        " def calculate_tax(amount):\n-    return amount * 0.1\n+    return amount * 0.18\n"
+    )
+    planner = _OllamaPlanner([
+        json.dumps({
+            "notes": "found calculate_tax",
+            "done": True,
+            "roadmap": {
+                "title": "Update tax rate",
+                "summary": "Update calculate_tax to 18%.",
+                "steps": [{"title": "Update calculate_tax", "files": ["billing.py"], "details": "0.1 -> 0.18"}],
+            },
+        }),
+        bad_patch,
+        unified_fix,
+    ])
+    agent = ProjectAgent(planner, root=root)
+    assert agent.context_chars == 28_000
+    assert agent.explore_tokens == 1_536
+
+    roadmap = agent.build_roadmap("billing.py me calculate_tax ko update karo")
+    # Prefetch must jump directly to lines around calculate_tax (> 100) without reading whole 350-line file
+    assert any(s >= 190 for s, _ in roadmap.read_spans["billing.py"])
+    assert planner.calls[0]["think"] is False
+
+    report = ProjectAgent(planner, root=root).implement(roadmap.json_path)
+    assert report.steps_done == 1
+    assert "amount * 0.18" in (root / "billing.py").read_text(encoding="utf-8")
+    # Pass 1 used fast think=False, repair pass automatically switched to think=True
+    assert planner.calls[1]["think"] is False
+    assert planner.calls[2]["think"] is True
+
+
+def test_ollama_streaming_ndjson_pool_and_cancel(monkeypatch):
+    import http.client
+
+    from ai.providers import ollama_adapter
+
+    class _FakeResp:
+        def __init__(self, lines):
+            self._lines = list(lines)
+            self.status = 200
+            self.reason = "OK"
+            self.will_close = False
+
+        def readline(self):
+            return self._lines.pop(0) if self._lines else b""
+
+        def read(self):
+            return b""
+
+    class _FakeConn:
+        sock = object()
+
+        def __init__(self, lines):
+            self._lines = lines
+            self.timeout = 30
+
+        def request(self, method, path, body=None, headers=None):
+            self.sent = json.loads(body.decode("utf-8"))
+
+        def getresponse(self):
+            return _FakeResp(self._lines)
+
+        def close(self):
+            pass
+
+    ndjson = [
+        json.dumps({"response": "Hello ", "done": False}).encode("utf-8") + b"\n",
+        json.dumps({"response": "world", "done": True, "done_reason": "stop"}).encode("utf-8") + b"\n",
+    ]
+    fake_conn = _FakeConn(ndjson)
+    monkeypatch.setattr(ollama_adapter, "_get_connection", lambda *a: fake_conn)
+    monkeypatch.setattr(ollama_adapter, "_return_connection", lambda *a: None)
+
+    turn = call_ollama(
+        base_url="https://t4.ngrok-free.dev",
+        model="qwen3:8b",
+        timeout=30,
+        prompt="hi",
+        conversation=True,
+        urlopen=ollama_adapter._STDLIB_URLOPEN,
+    )
+    assert turn.text == "Hello world"
+    assert fake_conn.sent["stream"] is True
+
+    # Mid-stream cancel aborts without waiting for remaining chunks
+    fake_conn2 = _FakeConn(list(ndjson))
+    monkeypatch.setattr(ollama_adapter, "_get_connection", lambda *a: fake_conn2)
+    with pytest.raises(RuntimeError, match="stopped"):
+        call_ollama(
+            base_url="https://t4.ngrok-free.dev",
+            model="qwen3:8b",
+            timeout=30,
+            prompt="hi",
+            conversation=True,
+            cancelled=lambda: True,
+            urlopen=ollama_adapter._STDLIB_URLOPEN,
+        )
+    assert isinstance(http.client.HTTPConnection, type)
+
+
+def test_main_window_displays_orbit_instructions_on_main_screen():
+    from unittest.mock import Mock, patch
+
+    from PySide6.QtWidgets import QApplication
+
+    from ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication(["main-screen-ui", "-platform", "offscreen"])
+    with patch("ui.main_window.native_dependency_error", return_value="no native"), patch(
+        "ui.main_window.UpdateController"
+    ) as fake_updater:
+        fake_updater.return_value.check = Mock()
+        window = MainWindow()
+    try:
+        session = window.current_session()
+        assert window._right_collapsed is True
+        window.orbit.task_session = session
+        window.orbit.activity_posted.emit(session, "read", "› `main.py` lines 1–80")
+        window.orbit.output_ready.emit(session, "Done updating main.py.")
+        app.processEvents()
+        plain = session.console.toPlainText()
+        assert window._right_collapsed is True
+        assert "main.py lines 1–80" in plain
+        assert "Done updating main.py." in plain
+    finally:
+        window.orbit.stop_task()
+        window.close()
+        window.deleteLater()
+        app.processEvents()
