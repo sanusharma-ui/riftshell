@@ -7,12 +7,14 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 
+CONTEXT_256K = 262_144
+
 # Shared validation ranges for JSON configuration and the desktop editor.
 MODE_LIMITS = {
-    "prompt_tokens": (2000, 200000), "output_tokens": (128, 32768),
-    "history_turns": (0, 50), "max_files": (1, 100),
-    "file_chars": (256, 100000), "max_steps": (1, 20),
-    "inspection_passes": (1, 10),
+    "prompt_tokens": (2000, 524_288), "output_tokens": (128, 65_536),
+    "history_turns": (0, 200), "max_files": (1, 500),
+    "file_chars": (256, 500_000), "max_steps": (1, 100),
+    "inspection_passes": (1, 50),
 }
 
 
@@ -46,17 +48,17 @@ class OrbitMode:
 
 def default_modes() -> tuple[OrbitMode, ...]:
     return (
-        OrbitMode(),  # Balanced - unchanged
+        OrbitMode(),  # Balanced - compact shell assistance & deterministic baseline
         OrbitMode(
-            name="High", prompt_tokens=32000, output_tokens=4096, history_turns=12,
-            max_files=16, file_chars=16000, max_steps=8, inspection_passes=3,
+            name="High", prompt_tokens=64_000, output_tokens=8_192, history_turns=16,
+            max_files=32, file_chars=48_000, max_steps=16, inspection_passes=6,
             compact_prompt=False,
         ),
-        # Agentic: tight per-step budget, but more planning steps for multi-command tasks.
+        # Agentic (256K): Full Claude-Code / Antigravity style 256K context & multi-step coding.
         OrbitMode(
-            name="Agentic", prompt_tokens=8000, output_tokens=1024, history_turns=6,
-            max_files=8, file_chars=6000, max_steps=12, inspection_passes=3,
-            compact_prompt=True,
+            name="Agentic", prompt_tokens=CONTEXT_256K, output_tokens=16_384, history_turns=18,
+            max_files=120, file_chars=160_000, max_steps=50, inspection_passes=15,
+            compact_prompt=False,
         ),
     )
 
@@ -93,7 +95,8 @@ def modes_from_env() -> tuple[tuple[OrbitMode, ...], OrbitMode]:
             modes = decode_modes(Path(path).expanduser().read_text(encoding="utf-8"))
         except OSError as exc:
             raise ValueError("Cannot read AI_MODES_FILE. Choose an existing Orbit modes JSON file.") from exc
-    return modes, select_mode(modes, os.getenv("AI_MODE", modes[0].name))
+    raw_mode = os.getenv("AI_MODE", "").strip() or modes[0].name
+    return modes, select_mode(modes, raw_mode)
 
 
 def estimated_tokens(text: str) -> int:

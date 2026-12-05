@@ -2,13 +2,42 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QSettings
 
 from ai.config import AIConfig
-from ai.modes import decode_modes, select_mode
+from ai.modes import CONTEXT_256K, OrbitMode, decode_modes, select_mode
+
+
+def resolve_active_workspace_root(
+    configured_root: Path | str | None,
+    current_dir: Path | str | None = None,
+) -> Path:
+    """Resolve the effective project root for an Orbit session.
+
+    When the terminal's working directory stays inside ``configured_root`` (e.g. a
+    subfolder of a repo), keep ``configured_root`` so parent-repo files remain visible.
+    When the user explicitly navigates their terminal to another project directory
+    (e.g. ``cd D:\\test\\ai-chatbot``), treat that active ``current_dir`` as the bounded
+    project root for inspection, native tools, diff previews, and checkpoints while
+    still blocking ``../..`` traversal outside ``current_dir``.
+    """
+    base = (
+        Path(configured_root).expanduser().resolve(strict=False)
+        if configured_root is not None
+        else Path.cwd().resolve(strict=False)
+    )
+    if current_dir is None:
+        return base
+    cur = Path(current_dir).expanduser().resolve(strict=False)
+    try:
+        cur.relative_to(base)
+        return base
+    except ValueError:
+        return cur
 
 
 SERVICE = "RiftShell Orbit"
@@ -108,10 +137,51 @@ def _parse_ids(value: str) -> set[int]:
     return result
 
 
+def _upgrade_legacy_agentic_modes(modes: tuple[OrbitMode, ...]) -> tuple[OrbitMode, ...]:
+    """Upgrade unmodified legacy 8K `Agentic` saved presets to the 256K Agentic profile."""
+    upgraded = []
+    for item in modes:
+        if (
+            item.name.casefold() == "agentic"
+            and item.prompt_tokens == 8000
+            and item.output_tokens == 1024
+            and item.max_steps == 12
+        ):
+            upgraded.append(
+                OrbitMode(
+                    name=item.name,
+                    prompt_tokens=CONTEXT_256K,
+                    output_tokens=16_384,
+                    history_turns=18,
+                    max_files=120,
+                    file_chars=160_000,
+                    max_steps=50,
+                    inspection_passes=15,
+                    compact_prompt=False,
+                )
+            )
+        else:
+            upgraded.append(item)
+    return tuple(upgraded)
+
+
 def load_mode_preferences(config=None, settings=None):
     """Read non-secret mode preferences without accessing the credential store."""
     config = config or AIConfig.from_env()
     settings = settings or QSettings("RiftShell", "RiftShell")
-    modes = decode_modes(settings.value("ai/modes", "", type=str)) if settings.contains("ai/modes") else config.orbit_modes
-    mode = select_mode(modes, settings.value("ai/mode", config.orbit_mode.name, type=str))
+    modes = (
+        _upgrade_legacy_agentic_modes(decode_modes(settings.value("ai/modes", "", type=str)))
+        if settings.contains("ai/modes")
+        else config.orbit_modes
+    )
+    if settings.contains("ai/mode"):
+        chosen_name = settings.value("ai/mode", config.orbit_mode.name, type=str)
+    elif os.getenv("AI_MODE", "").strip():
+        chosen_name = config.orbit_mode.name
+    else:
+        chosen_name = next(
+            (m.name for m in modes if m.name.casefold() == "agentic"),
+            config.orbit_mode.name,
+        )
+    mode = select_mode(modes, chosen_name)
     return modes, mode

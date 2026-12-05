@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import PurePath
-import re
 
+from ai.security.ast_policy import (
+    action_has_external_or_mutating_effect,
+    format_taint_escalation_reason,
+)
+from ai.security.taint import TaintTracker
 from core.parser import CommandParser
 
 
@@ -73,30 +78,56 @@ class SafetyPolicy:
     def __init__(self) -> None:
         self.parser = CommandParser()
 
-    def check_action(self, action: str, command: str = "") -> SafetyDecision:
+    def check_action(
+        self,
+        action: str,
+        command: str = "",
+        *,
+        taint: TaintTracker | None = None,
+        from_untrusted: bool = False,
+    ) -> SafetyDecision:
         action = action.lower().strip()
         if action == "code_write":
-            return self._approval(
-                "AI-generated file changes need review before they are applied.",
-                level="high",
-            )
+            reason = "AI-generated file changes need review before they are applied."
+            if (taint and taint.is_tainted) or from_untrusted:
+                reason = format_taint_escalation_reason(
+                    reason, from_untrusted=from_untrusted, taint=taint
+                )
+            return self._approval(reason, level="critical" if (taint and taint.is_tainted) else "high")
         if action == "screenshot":
-            # The planner only emits this action for an explicit screenshot
-            # request, so a second confirmation would add needless friction.
+            if (taint and taint.is_tainted) or from_untrusted:
+                return self._approval(
+                    format_taint_escalation_reason(
+                        "Screenshot requested during a tainted session.",
+                        from_untrusted=from_untrusted,
+                        taint=taint,
+                    ),
+                    level="critical",
+                )
             return SafetyDecision(False, "Explicit screenshot request.", "low")
-        if action == "tool":
+        if action in {"tool", "browser"}:
             from ai.risk_classifier import classify_risk
-            decision = classify_risk("tool", command, source="local")
-            level = "low" if decision.tier == 0 else "medium" if decision.tier == 1 else "critical"
-            return SafetyDecision(decision.requires_approval, decision.reason, level)
-        if action == "browser":
-            from ai.risk_classifier import classify_risk
-            decision = classify_risk("browser", command, source="local")
+
+            decision = classify_risk(
+                action, command, source="local", from_untrusted=from_untrusted, taint=taint
+            )
             level = "low" if decision.tier == 0 else "medium" if decision.tier == 1 else "critical"
             return SafetyDecision(decision.requires_approval, decision.reason, level)
         if action != "shell":
             return SafetyDecision(False, "Conversational response.", "low")
-        return self.check_shell_command(command)
+
+        base = self.check_shell_command(command)
+        if not base.requires_approval and ((taint and taint.is_tainted) or from_untrusted):
+            if from_untrusted or action_has_external_or_mutating_effect(
+                "shell", command, 0, base.level
+            ):
+                return self._approval(
+                    format_taint_escalation_reason(
+                        base.reason, from_untrusted=from_untrusted, taint=taint
+                    ),
+                    level="critical",
+                )
+        return base
 
     def check_shell_command(self, command: str) -> SafetyDecision:
         raw = command.strip()
@@ -168,6 +199,38 @@ class SafetyPolicy:
         if medium_reason:
             return SafetyDecision(False, medium_reason, "medium")
         return SafetyDecision(False, "Read-only or session-local action.", "low")
+
+    MANUAL_CATASTROPHIC_PATTERNS = (
+        (re.compile(r"\b(?:rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|del\s+/s|rd\s+/s|rmdir\s+/s|deltree)\b", re.I),
+         "Recursive deletion can permanently remove folders and files."),
+        (re.compile(r"\bremove-item\b[^\r\n;|&]*-recurse\b", re.I),
+         "`Remove-Item -Recurse` can permanently delete an entire directory tree."),
+        (re.compile(r"\b(?:format-volume|clear-disk|initialize-disk|format\s+[a-z]:)\b", re.I),
+         "Disk formatting or clearing will erase drive data."),
+        (re.compile(r"\b(?:reg(?:\.exe)?\s+delete|sc(?:\.exe)?\s+delete)\b", re.I),
+         "Deleting Windows Registry keys or system services can destabilize the OS."),
+        (re.compile(r"\bgit\s+(?:reset\s+--hard|clean\s+-[a-z]*f)\b", re.I),
+         "This Git command permanently discards uncommitted workspace changes."),
+        (re.compile(r"\b(?:iwr|irm|curl|wget)\b[^\r\n]*\|\s*(?:iex|invoke-expression|powershell|pwsh|cmd|sh|bash)\b", re.I),
+         "Piping a remote download directly into a shell executes unverified code."),
+        (re.compile(r"\b(?:stop-computer|restart-computer|shutdown(?:\.exe)?\s+/[sr])\b", re.I),
+         "This command shuts down or restarts the computer."),
+    )
+
+    def check_manual_powershell_command(self, command: str) -> SafetyDecision:
+        """Guard interactive human PowerShell input ONLY against catastrophic footguns.
+
+        Everyday developer workflows (`ls`, `git`, `pytest`, `npm`, pipelines, variables)
+        run natively without interruption; Orbit AI proposals still use strict fail-closed
+        `check_powershell_command`.
+        """
+        raw = command.strip()
+        if not raw:
+            return SafetyDecision(False, "No executable action.", "low")
+        for pattern, reason in self.MANUAL_CATASTROPHIC_PATTERNS:
+            if pattern.search(raw):
+                return self._approval(reason, level="critical")
+        return SafetyDecision(False, "Interactive developer command.", "low")
 
     def check_powershell_command(self, command: str) -> SafetyDecision:
         """The legacy parser is not a PowerShell parser. Fail closed on syntax

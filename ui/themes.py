@@ -570,13 +570,13 @@ QWidget {{
     background-color: transparent;
     color: {TEXT_PRIMARY};
     font-family: {ui_font};
-    font-size: 13px;
+    font-size: 10pt;
 }}
 
 QLabel {{
     background-color: transparent;
     color: {TEXT_SECONDARY};
-    font-size: 12.5px;
+    font-size: 9.5pt;
     font-family: {ui_font};
     min-width: 0;
 }}
@@ -651,10 +651,53 @@ QLabel#orbitStatusBanner {{
     font-size: 12px;
 }}
 
-QFrame#infoCard, QFrame#shortcutCard, QFrame#extensionCard, QFrame#modeBar, QFrame#orbitComposer {{
+QFrame#infoCard, QFrame#shortcutCard, QFrame#extensionCard, QFrame#modeBar, QFrame#orbitComposer, QFrame#orbitFooter {{
     background-color: {input_fill};
     border: 1px solid rgba(255, 255, 255, 0.04);
     border-radius: 12px;
+}}
+
+QLabel#orbitModeChip {{
+    background-color: {theme.accentGlow};
+    color: {theme.accent_alt};
+    border: 1px solid {theme.accent};
+    border-radius: 9px;
+    padding: 3px 9px;
+    font-family: {mono_font};
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+}}
+
+QFrame#orbitApprovalBar {{
+    background-color: transparent;
+    border: none;
+    border-radius: 16px;
+}}
+
+QLabel#approvalBadge {{
+    background-color: {theme.accentGlow};
+    color: {theme.accent_alt};
+    border: 1px solid {theme.accent};
+    border-radius: 8px;
+    padding: 2px 8px;
+    font-family: {mono_font};
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.8px;
+}}
+
+QLabel#approvalTitle {{
+    color: {TEXT_PRIMARY};
+    font-family: {mono_font};
+    font-size: 12.5px;
+    font-weight: 700;
+}}
+
+QLabel#approvalDetail {{
+    color: {TEXT_SECONDARY};
+    font-family: {ui_font};
+    font-size: 11.5px;
 }}
 
 QFrame#commandInputShell {{
@@ -997,7 +1040,7 @@ QComboBox {{
     border: 1px solid {theme.panelBorder};
     border-radius: 10px;
     padding: 6px 12px;
-    font-size: 12.5px;
+    font-size: 9.5pt;
     min-height: 20px;
 }}
 
@@ -1023,6 +1066,7 @@ QComboBox QAbstractItemView {{
     border-radius: 10px;
     selection-background-color: {theme.selection};
     selection-color: {theme.text};
+    font-size: 9.5pt;
     padding: 4px;
     outline: none;
 }}
@@ -1033,7 +1077,7 @@ QSpinBox {{
     border: 1px solid {theme.panelBorder};
     border-radius: 10px;
     padding: 6px 10px;
-    font-size: 12.5px;
+    font-size: 9.5pt;
     min-height: 20px;
 }}
 
@@ -1056,7 +1100,7 @@ QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
 QCheckBox {{
     color: {theme.text};
     spacing: 8px;
-    font-size: 12.5px;
+    font-size: 9.5pt;
 }}
 
 QCheckBox::indicator {{
@@ -1104,6 +1148,6 @@ QToolTip {{
     border: 1px solid {theme.panelBorder};
     border-radius: 8px;
     padding: 6px 10px;
-    font-size: 12px;
+    font-size: 9pt;
 }}
 """

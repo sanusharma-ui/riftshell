@@ -1,9 +1,9 @@
 """test_updater.py - Unit tests for RiftShell updater and update_ui modules."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
-import hashlib
 import os
 import sys
 import unittest
@@ -12,8 +12,7 @@ from unittest.mock import MagicMock, patch
 from PySide6.QtWidgets import QApplication
 
 import updater
-from update_ui import CheckWorker, DownloadWorker, UpdateController
-
+from update_ui import CheckWorker, DownloadWorker
 
 APP = QApplication.instance() or QApplication([])
 
@@ -118,6 +117,65 @@ class UpdaterCoreTests(unittest.TestCase):
             self.assertEqual(args[0][0], "cmd")
             self.assertEqual(args[0][1], "/c")
             self.assertEqual(kwargs["creationflags"], 0x08000000)
+
+    def test_onedir_zip_download_and_safe_extraction(self):
+        import tempfile
+        import zipfile
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("RiftShell/RiftShell.exe", b"MZ-fake-exe")
+            zf.writestr("RiftShell/_internal/python312.dll", b"dll-bytes")
+            zf.writestr("RiftShell/plugins/hello/plugin.py", b"# plugin")
+        zip_bytes = buf.getvalue()
+        sha = hashlib.sha256(zip_bytes).hexdigest()
+        manifest = {
+            "version": "2.1.0",
+            "url": "https://example.com/RiftShell-v2.1.0-windows.zip",
+            "sha256": sha,
+        }
+        self.assertTrue(updater.is_zip_manifest(manifest))
+
+        fake_resp = MagicMock()
+        fake_resp.read.side_effect = [zip_bytes, b""]
+        fake_resp.headers = {"Content-Length": str(len(zip_bytes))}
+        fake_resp.__enter__.return_value = fake_resp
+
+        with patch("urllib.request.urlopen", return_value=fake_resp):
+            downloaded_zip = updater.download_update(manifest)
+        try:
+            self.assertTrue(downloaded_zip.endswith("RiftShell_update.zip"))
+            with tempfile.TemporaryDirectory() as stage_dir:
+                bundle_root = updater.extract_update_archive(downloaded_zip, stage_dir)
+                self.assertTrue((bundle_root / "RiftShell.exe").is_file())
+                self.assertTrue((bundle_root / "_internal" / "python312.dll").is_file())
+
+            with patch.object(sys, "frozen", True, create=True), \
+                 patch("subprocess.Popen") as mock_popen:
+                updater.apply_update(downloaded_zip)
+                mock_popen.assert_called_once()
+                bat_file = mock_popen.call_args[0][0][2]
+                bat_text = open(bat_file, encoding="utf-8").read()
+                self.assertIn("robocopy", bat_text)
+        finally:
+            if os.path.exists(downloaded_zip):
+                os.remove(downloaded_zip)
+
+    def test_extract_update_archive_blocks_zip_slip_traversal(self):
+        import tempfile
+        import zipfile
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("../../evil.exe", b"malicious")
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_zip = os.path.join(tmp, "bad.zip")
+            with open(bad_zip, "wb") as handle:
+                handle.write(buf.getvalue())
+            stage = os.path.join(tmp, "stage")
+            with self.assertRaises(RuntimeError) as ctx:
+                updater.extract_update_archive(bad_zip, stage)
+            self.assertIn("Zip-Slip", str(ctx.exception))
 
 
 class UpdateUITests(unittest.TestCase):

@@ -16,13 +16,15 @@ import threading
 import uuid
 from pathlib import Path
 
+from core.job_object import ProcessJob
+
 
 def native_dependency_error() -> str:
     if os.name != "nt":
         return "Native terminal sessions currently require Windows 10/11. RiftShell commands remain available."
     try:
-        import winpty  # noqa: F401
         import pyte  # noqa: F401
+        import winpty  # noqa: F401
     except (ImportError, OSError):
         return "Native terminal dependencies are unavailable. Install requirements.txt using the Python that launches RiftShell, then restart."
     return ""
@@ -150,6 +152,8 @@ class NativeTerminal:
         self.dimensions = (rows, columns)
         self.shell_name = "PowerShell"
         self._process = None
+        self._job: ProcessJob | None = None
+        self._job_attached = False
         self._closing = threading.Event()
         self._requests: queue.Queue = queue.Queue()
         self._reader = None
@@ -218,6 +222,9 @@ class NativeTerminal:
                 cmdline=" " + subprocess.list2cmdline(["-NoLogo", "-NoExit", "-EncodedCommand", powershell_startup(self.token)]),
             )
             self._process = process
+            self._job = ProcessJob()
+            pid = int(getattr(process, "pid", 0) or 0)
+            self._job_attached = bool(self._job.available and pid > 0 and self._job.assign(pid))
             read_finished = threading.Event()
             self._reader = threading.Thread(
                 target=self._read_output, args=(process, read_finished),
@@ -244,8 +251,11 @@ class NativeTerminal:
         finally:
             if process is not None:
                 try:
-                    # Terminate the complete tree, including dev-server reload
-                    # children, before releasing the pseudoconsole handles.
+                    # Kernel-enforced teardown: terminate the whole Job Object tree
+                    # (dev servers, watchers, nested shells) deterministically, then
+                    # fall back to taskkill only if the job could not contain the process.
+                    if self._job is not None and self._job.available and self._job_attached:
+                        self._job.terminate()
                     if process.isalive():
                         subprocess.run(
                             ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
@@ -254,6 +264,9 @@ class NativeTerminal:
                         )
                 except Exception:
                     self._emit("error", "Could not terminate the terminal process tree. Check running processes before restarting the task.")
+            if self._job is not None:
+                self._job.close()
+                self._job = None
             if self._reader:
                 self._reader.join(timeout=2)
             self._emit("exit", None)

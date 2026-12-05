@@ -2,9 +2,9 @@
 
 # RiftShell Orbit
 
-### RiftShell Orbit — Local-first AI Automation Workspace for Windows
+### RiftShell Orbit — Verifiable Agentic Terminal & Safe Execution Runtime for Windows
 
-**A developer shell that can understand your workspace, run real commands, review code, and stay out of your way.**
+**A real PowerShell terminal with an AI agent you can audit, interrupt, and roll back.**
 
 ![Windows](https://img.shields.io/badge/Windows-native-0078D4?style=for-the-badge&logo=windows11&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-powered-3776AB?style=for-the-badge&logo=python&logoColor=white)
@@ -34,6 +34,59 @@ https://github.com/user-attachments/assets/2fa371f0-72e9-4bdb-9210-5bac7b2f9ccb
 
 
 
+## Three lanes, one input bar
+
+| Lane | Prefix | Runs in | Purpose |
+|---|---|---|---|
+| **Shell** | *(none)* | Real PowerShell over ConPTY | Every real command, pipe, and script behaves exactly as in Windows Terminal. |
+| **System** | `/` | RiftShell control plane | Diagnostics, checkpoints, audit, modes, themes, MCP. Never collides with real binaries. |
+| **Agent** | `@orbit` / `@o` | Orbit AI | Multi-step workspace agent with native tool calling. |
+
+| Slash command | What it does |
+|---|---|
+| `/health` | ConPTY, ONNX router, provider, disk, security and checkpoint diagnostics. |
+| `/fix` | Sends the last failed command, exit code, duration and output to Orbit for root-cause repair. |
+| `/trace [n]` | Provider/routing/execution spans with per-stage p50 / p95 / max latency. |
+| `/checkpoint create <label> [paths]` | SHA-256 snapshot of the workspace (or chosen paths). |
+| `/rollback [latest \| <id>] [--force]` | Atomic, verified restore; refuses to overwrite your newer manual edits without `--force`. |
+| `/runs [n \| <id>]` | Durable (SQLite WAL) history of every agent run and its step timeline. |
+| `/audit [verify]` | Inspect and cryptographically verify the hash-chained security log. |
+| `/mcp [tools \| call \| stop]` | Connect to Model Context Protocol servers. |
+| `/mode`, `/theme`, `/plugins`, `/history`, `/clear`, `/update`, `/help` | Workspace control. |
+
+Every finished command ends with a **command block footer**, for example `ok · 412 ms` or `exit 1 · 1.24 s`.
+
+## Engineering guarantees
+
+| Guarantee | Mechanism | Verified by |
+|---|---|---|
+| **Prompt-injection resistance** | Information-flow taint tracking: once a run ingests untrusted content (web, MCP, hostile file text) every side effect is forced to human confirmation, bypassing cached grants. | `evals/` (`injection_recall`, `taint_escalation_rate`) |
+| **No command-chain bypass** | The whole statement chain (`;` `&&` `\|\|` `\|` `$()`) is classified; the strictest tier wins. | `evals/` (`destructive_catch_rate`) |
+| **Tamper-evident audit** | SHA-256 hash-chained JSONL with secret redaction; `/audit verify` detects edits, deletions and reordering. | `evals/` (`audit_tamper_detection`) |
+| **Time-travel rollback** | Every approved AI write records a SHA-256 manifest (including brand-new files); restore is atomic, binary-safe and conflict-aware. | `evals/` (`rollback_byte_fidelity`) |
+| **Crash-resilient state** | Agent runs, steps and taint levels persist in SQLite WAL (`.riftshell_state/`). | `tests/test_state_and_checkpoints.py` |
+| **No orphan processes** | The terminal shell and every MCP server run inside a kernel Job Object with `KILL_ON_JOB_CLOSE`; closing a tab or crashing RiftShell reaps the whole tree. | `tests/test_job_objects_and_blocks.py` |
+| **Least-privilege MCP** | stdio client, scrubbed environment, only `readOnlyHint` tools exposed to the agent, all results treated as untrusted. | `tests/test_mcp_client.py` |
+
+### Benchmarks
+
+```powershell
+python -m evals.run_evals            # prints the report; exit code 1 if any gate fails
+python -m evals.run_evals --json evals/results/latest.json
+```
+
+The suite runs offline and deterministically against the production code paths and is enforced in CI (`tests/test_evals.py`). Latency gates: routing p95 ≤ 5 ms, risk classification p95 ≤ 25 ms, injection scan of an ~11 KB page p95 ≤ 25 ms.
+
+### Model Context Protocol
+
+Add servers to `<workspace>/.riftshell/mcp.json`:
+
+```json
+{"mcpServers": {"git": {"command": "uvx", "args": ["mcp-server-git"]}}}
+```
+
+Use `/mcp tools git` to inspect them. Tools that declare `readOnlyHint` become available to `@orbit`; mutating tools are only reachable through an explicit `/mcp call <server> <tool> {json}`.
+
 ## Why RiftShell Orbit?
 
 | Capability | What it gives you |
@@ -49,25 +102,25 @@ https://github.com/user-attachments/assets/2fa371f0-72e9-4bdb-9210-5bac7b2f9ccb
 
 ## See Orbit think
 
-Ask naturally from the Orbit panel:
+Ask Orbit directly from RiftShell's unified command bar by prefixing with `@orbit` (or short alias `@o`) — Orbit's responses appear cleanly in the dedicated output-only Orbit panel without cluttering terminal history:
 
 ```text
-Explain the structure of this project.
+@orbit Explain the structure of this project.
 ```
 
 ```text
-Read README.md and explain what this project does.
+@orbit Read README.md and explain what this project does.
 ```
 
 ```text
-Review ai/safety.py for bugs, but do not change anything.
+@o Review ai/safety.py for bugs, but do not change anything.
 ```
 
 ```text
-Review ai/safety.py, fix any real bugs, and show me the proposed changes before applying them.
+@orbit Review ai/safety.py, fix any real bugs, and show me the proposed changes before applying them.
 ```
 
-For file understanding, Orbit reads bounded workspace context privately and answers in the chat panel. It does not flood the terminal with raw content. If you explicitly want raw output, use the terminal command:
+When Orbit proposes a risky command or file edit, an interactive **Yes / No approval bar** pulses directly above the unified input bar (`Alt+Y` / `Alt+N`). Unprefixed commands run directly through RiftShell's built-in shell and PowerShell session as usual:
 
 ```text
 read README.md
@@ -125,7 +178,9 @@ High starts with eight steps and three passes. Every new
 risky command and every file change still requires its own approval. Tasks stay
 attached to their original terminal tab. **Stop task** prevents further steps;
 an in-flight provider request or an already approved atomic file write may finish.
-Task state is currently in memory and does not resume after restarting the app.
+Task state is durable: every run, step and taint level is persisted to SQLite (WAL) and
+can be inspected with `/runs`. Interrupted runs are never silently resumed; review them and
+start a fresh request.
 This execution loop is desktop-only; the optional Telegram flow is unchanged.
 
 Choose **Balanced** or **High** from the Orbit panel's **Mode** selector. Open
@@ -343,52 +398,50 @@ Available flows include natural-language requests, direct RiftShell commands, sc
 
 ## Shell power, when you want it
 
-RiftShell supports commands, aliases, variables, redirection, pipelines, and conditional chaining:
+Unprefixed input goes straight to a real PowerShell session, so everything you already know works:
 
 ```text
-files
-where
-goto D:\Projects
-makefolder demo
-calc 5 + 7 * 2
-echo hello > note.txt
-files | filter py | sort | take 5
-setvar PROJECT RiftShell
-echo $PROJECT
-where ; files
-makefolder logs && echo created
-read missing.txt || echo fallback
-run python --version
+git status
+Get-ChildItem | Where-Object { $_.Length -gt 1MB } | Sort-Object Length
+python -m pytest -q
+npm run build
 ```
 
-Useful discovery commands:
+RiftShell's own features live behind `/` so they never shadow real executables:
 
 ```text
-help
-plugins
-history
-tree
+/health
+/checkpoint create before-refactor
+/rollback latest
+/runs
 ```
 
 ## How it fits together
 
 ```mermaid
 flowchart LR
-    UI[Desktop UI] --> Shell[Shell Runtime]
-    Telegram[Telegram Bot] --> Orbit[Orbit Planner]
-    UI --> Orbit
-    Orbit --> Inspect[Workspace Inspector]
-    Orbit --> Safety[Smart Approval Policy]
-    Inspect --> Orbit
-    Safety --> Shell
-    Safety --> Review[Diff Review and Backups]
-    Review --> Files[Workspace Files]
-    Shell --> Registry[Command Registry]
-    Plugins[Plugins] --> Registry
-    Providers[Gemini / Groq / Ollama] --> Orbit
+    Bar[Unified input bar] -->|plain text| PTY[PowerShell over ConPTY]
+    Bar -->|/slash| Control[Slash control plane]
+    Bar -->|@orbit| Planner[Orbit planner]
+    Planner --> Tools[Native tool loop]
+    Tools --> Taint[Taint tracker]
+    MCP[MCP servers] --> Tools
+    Tools --> Policy[AST risk policy]
+    Taint --> Policy
+    Policy -->|approved| PTY
+    Policy -->|approved diff| Writer[Atomic writer]
+    Writer --> Checkpoints[(SHA-256 checkpoints)]
+    Planner --> State[(SQLite WAL run state)]
+    Policy --> Audit[(Hash-chained audit log)]
+    PTY --> Job[Job Object: kill-on-close]
+    MCP --> Job
+    Providers[Gemini / Groq / Ollama] --> Planner
+    Control --> Checkpoints
+    Control --> State
+    Control --> Audit
 ```
 
-The shell remains useful on its own. Orbit is an assistant layer over the same command registry, so built-in and plugin commands share one execution model.
+Orbit is an assistant layer over a real terminal. Every effect passes the same policy engine and lands in the same audit log, checkpoint store and run history.
 
 ## Project structure
 
@@ -396,15 +449,19 @@ The shell remains useful on its own. Orbit is an assistant layer over the same c
 RiftShell/
 |-- main.py                 # Desktop entry point
 |-- run_ai_bot.py           # Optional Telegram entry point
-|-- ai/                     # Planning, providers, inspection, safety, file review
-|-- commands/               # Built-in RiftShell commands
-|-- core/                   # Parser, shell runtime, registry, plugin loader
-|-- plugins/                # Git and example plugins
-|-- ui/                     # PySide6 workspace and themes
-|-- utils/                  # Safe filesystem utilities
-|-- tests/                  # Provider, safety, inspection, and editing tests
-|-- assets/                 # Application resources
-|-- .env.example            # Configuration template
+|-- ai/
+|   |-- providers/          # Gemini (google-genai) / Groq / Ollama adapters
+|   |-- runtime/            # Tool loop, memory, envelope parsing, SQLite run state
+|   |-- security/           # AST policy, taint tracking, hash-chained audit
+|   |-- checkpoints.py      # SHA-256 time-travel checkpoints and rollback
+|   |-- mcp_client.py       # Model Context Protocol stdio client
+|   `-- workspace_tools.py  # Typed read_file / edit_file / run_shell ... tools
+|-- core/                   # Slash router, native terminal, Job Objects, command blocks
+|-- ui/                     # PySide6 workspace, terminal sessions, Orbit panel
+|-- evals/                  # Quantitative benchmark suite and CI gates
+|-- commands/  plugins/     # Built-in and plugin commands
+|-- tests/                  # Unit, integration and eval-gate tests
+|-- pyproject.toml          # ruff / pytest configuration
 |-- requirements.txt        # Python dependencies
 `-- README.md
 ```
@@ -456,18 +513,24 @@ Run the test suite:
 py -m pytest -q
 ```
 
-Compile-check the Python modules:
+Lint and compile-check:
 
 ```powershell
-py -m compileall -q ai core ui commands plugins tests
+py -m ruff check .
+py -m compileall -q ai core ui commands plugins tests evals
 ```
 
-Current coverage includes AI provider selection, response envelopes, smart approvals, chained-command protection, workspace inspection, sensitive-file filtering, complete diff previews, stale-review protection, transactional rollback, file backups, and inspect-to-edit agent behavior.
+Run the quantitative benchmarks:
+
+```powershell
+py -m evals.run_evals
+```
+
+Current coverage includes provider selection and native tool calling, the AST risk policy, taint tracking and prompt-injection resistance, hash-chained audit verification, durable run state, SHA-256 checkpoints and rollback (including conflict and corruption handling), Windows Job Object process-tree termination, the MCP client against a real stdio server, workspace inspection, stale-review protection and transactional writes.
 
 ## Roadmap
 
-- persistent task cards and resumable agent runs
-- one-click checkpoint restoration
+- resumable agent runs from durable state
 - reusable parameterized workflows
 - WSL, SSH, and Docker execution targets
 - capability-based plugin permissions

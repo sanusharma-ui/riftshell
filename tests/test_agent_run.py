@@ -140,7 +140,7 @@ class OrbitLoopUITests(unittest.TestCase):
         self.assertIs(self.panel.pending_action, action)
         self.panel.approve()
         self.assertEqual(self.emitted, [(action, True, None)])
-        self.assertFalse(self.panel.input.isEnabled())
+        self.assertFalse(self.panel.can_accept_input)
 
     def test_stop_discards_late_planner_action(self):
         self.panel.stop_task()
@@ -199,7 +199,7 @@ class OrbitLoopUITests(unittest.TestCase):
         self.panel._set_thinking(True)
         self.panel.stop_button.setEnabled(True)
         self.panel._show_plan(AgentAction("respond", "Finished."))
-        self.assertTrue(self.panel.input.isEnabled())
+        self.assertTrue(self.panel.can_accept_input)
         self.assertFalse(self.panel.thinking_timer.isActive())
         self.assertFalse(self.panel.stop_button.isEnabled())
 
@@ -210,7 +210,7 @@ class OrbitLoopUITests(unittest.TestCase):
         self.panel.worker = old
         self.panel._set_thinking(True)
         self.panel.stop_task()
-        self.assertTrue(self.panel.input.isEnabled())
+        self.assertTrue(self.panel.can_accept_input)
         self.assertFalse(self.panel.thinking_timer.isActive())
         self.panel.task = AgentRun("new task")
         before = list(self.panel.messages)
@@ -261,14 +261,14 @@ class OrbitLoopUITests(unittest.TestCase):
         self.panel._show_plan(AgentAction("shell", command="files", continue_after_result=True))
         self.panel.show_execution_result("files", SimpleNamespace(success=True, output="main.py"))
         self.assertTrue(self.panel.continue_timer.isActive())
-        self.assertFalse(self.panel.input.isEnabled())
+        self.assertFalse(self.panel.can_accept_input)
         self.assertEqual(self.panel.task.observations[0]["output"], "main.py")
 
     def test_one_step_command_completes_locally_without_second_model_call(self):
         self.panel._show_plan(AgentAction("shell", command="where"))
         self.panel.show_execution_result("where", SimpleNamespace(success=True, output=str(Path.cwd())))
         self.assertFalse(self.panel.continue_timer.isActive())
-        self.assertTrue(self.panel.input.isEnabled())
+        self.assertTrue(self.panel.can_accept_input)
         self.assertTrue(self.panel.task.stopped)
         self.assertIn("You are currently in the workspace directory", self.panel.stream_text)
 
@@ -307,8 +307,7 @@ class OrbitLoopUITests(unittest.TestCase):
                 self.panel.show_execution_result(action.command, results[0])
                 self.assertFalse(self.panel.continue_timer.isActive())
                 self.assertTrue(self.panel.task.stopped)
-                self.assertTrue(self.panel.input.isEnabled())
-                self.assertTrue(self.panel.plan_button.isEnabled())
+                self.assertTrue(self.panel.can_accept_input)
                 self.assertFalse(self.panel.executing)
 
     def test_command_exception_returns_a_failure_result(self):

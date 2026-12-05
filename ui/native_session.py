@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import queue
-from time import perf_counter
 from pathlib import Path
+from time import perf_counter
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -29,6 +29,10 @@ class NativeSession(QObject):
         self.location = str(self.cwd)
         self.virtual_env = ""
         self.command = ""
+        self.last_command = ""
+        self.last_exit_code = 0
+        self.last_duration_ms = 0.0
+        self._started_at = 0.0
         self._sequence = 0
         self._output = ""
         self._cancelled = False
@@ -68,6 +72,7 @@ class NativeSession(QObject):
         if self.busy or self.exited or self.closing:
             return False
         self.command = command
+        self._started_at = perf_counter()
         self._output = ""
         self._cancelled = False
         self.terminal.input_enabled = True
@@ -96,18 +101,33 @@ class NativeSession(QObject):
         self.terminal.input_enabled = False
         self.transport.close()
 
-    def _finish(self, success: bool, message: str = ""):
+    def _finish(self, success: bool, message: str = "", exit_code: int | None = None):
         command, self.command = self.command, ""
+        elapsed_ms = max(0.0, (perf_counter() - self._started_at) * 1000.0) if self._started_at else 0.0
+        self._started_at = 0.0
         self._syncing = False
         self._queued_command = ""
         self.terminal.input_enabled = False
         output = output_excerpt(self._output)
         if message:
             output = (output + "\n" + message).strip()
+        resolved_exit = exit_code if exit_code is not None else (0 if success else 1)
         self.shell.ctx.last_output = output
+        if command:
+            self.last_command = command
+            self.last_exit_code = resolved_exit
+            self.last_duration_ms = elapsed_ms
         self.changed.emit()
         if command:
-            self.completed.emit(command, CommandResult(output=output, success=success))
+            self.completed.emit(
+                command,
+                CommandResult(
+                    output=output,
+                    success=success,
+                    exit_code=resolved_exit,
+                    duration_ms=elapsed_ms,
+                ),
+            )
 
     def _prompt(self, state):
         if state["sequence"] <= self._sequence:
@@ -125,16 +145,23 @@ class NativeSession(QObject):
             self._syncing = False
             command, self._queued_command = self._queued_command, ""
             if self._cancelled or state["exit_code"] != 0 or self.cwd != self._sync_target:
-                self._finish(False, "Directory synchronization failed or was cancelled; the requested command was not run.")
+                self._finish(
+                    False,
+                    "Directory synchronization failed or was cancelled; the requested command was not run.",
+                    exit_code=state["exit_code"] or 1,
+                )
             else:
                 self._output = ""
+                self._started_at = perf_counter()
                 self.terminal.input_enabled = True
                 self.transport.write(command + "\r")
             return
         if self.command:
+            exit_code = 130 if (self._cancelled and state["exit_code"] == 0) else state["exit_code"]
             self._finish(
                 state["exit_code"] == 0 and not self._cancelled,
                 "Command interrupted." if self._cancelled else "",
+                exit_code=exit_code,
             )
         else:
             self.terminal.input_enabled = False
