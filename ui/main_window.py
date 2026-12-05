@@ -43,7 +43,11 @@ from PySide6.QtWidgets import (
 
 from ai.code_writer import WriteResult
 from ai.config import AIConfig
-from ai.desktop_settings import load_desktop_config, saved_telegram_token_exists
+from ai.desktop_settings import (
+    load_desktop_config,
+    resolve_active_workspace_root,
+    saved_telegram_token_exists,
+)
 from ai.telegram_control import TelegramControlService
 from core.native_terminal import native_dependency_error  # noqa: F401
 from core.shell import Shell
@@ -756,6 +760,8 @@ class MainWindow(QMainWindow):
                 )
                 self.settings.setValue(f"{group}/{key}", value)
         self.settings.sync()
+        if self.orbit.can_accept_input:
+            self.orbit.planner = None
         self.preferences["telegram_token_saved"] = self._telegram_token_saved()
         self._configure_telegram()
         self.apply_theme(preferences["theme"])
@@ -968,9 +974,10 @@ class MainWindow(QMainWindow):
                     return
                 task = self.orbit.task
                 config = task.planner.config if task and task.planner else load_desktop_config()
+                active_ws = resolve_active_workspace_root(config.workspace_root, session.shell.ctx.cwd)
                 self._orbit_write_worker = FileWriteWorker(
                     action.files,
-                    config.workspace_root,
+                    active_ws,
                     config.allow_outside_workspace,
                     session.shell.ctx.cwd,
                     expected_snapshots,

@@ -283,7 +283,7 @@ def preview_file_writes(
     workspace_root: Path,
     allow_outside_workspace: bool,
     current_dir: Path | None = None,
-    max_chars: int = 24_000,
+    max_chars: int = 250_000,
 ) -> WritePreview:
     """Build a complete bounded diff and capture the exact reviewed file states."""
     if not files:

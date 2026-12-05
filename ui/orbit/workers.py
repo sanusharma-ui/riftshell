@@ -7,7 +7,7 @@ from time import perf_counter
 from PySide6.QtCore import QThread, Signal
 
 from ai.code_writer import WriteResult, apply_file_writes, preview_file_writes
-from ai.desktop_settings import load_desktop_config
+from ai.desktop_settings import load_desktop_config, resolve_active_workspace_root
 from ai.provider_runtime import PROVIDER_RUNTIME
 from core.base import CommandResult
 from core.shell import Shell
@@ -160,9 +160,10 @@ class PreviewWorker(QThread):
 
     def run(self):
         try:
+            active_root = resolve_active_workspace_root(self.config.workspace_root, self.current_dir)
             preview = preview_file_writes(
                 self.action.files,
-                self.config.workspace_root,
+                active_root,
                 self.config.allow_outside_workspace,
                 self.current_dir,
             )

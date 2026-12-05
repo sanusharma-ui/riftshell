@@ -83,7 +83,24 @@ class LocalFallbackMixin:
         normalized = re.sub(r"\s+", " ", lowered).strip(" .?!")
 
         analysis_intent = bool(
-            re.search(r"\b(?:analy[sz]e|explain|fix|improve|review|understand|bugs?)\b", normalized)
+            re.search(
+                r"\b(?:analy[sz]e|explain|fix|improve|review|understand|bugs?|summarize|describe|overview)\b",
+                normalized,
+            )
+        )
+        project_overview_intent = bool(
+            not re.search(r"\b(?:riftshell|orbit)\b", normalized)
+            and (
+                re.search(
+                    r"\b(?:tell\s+me\s+about|what\s+(?:is|does)|explain|summarize|describe|overview\s+of|review|analy[sz]e)\b.*"
+                    r"\b(?:this|my|our|current|the)\s+(?:project|repo|repository|codebase|workspace|folder|directory|app|application)\b",
+                    normalized,
+                )
+                or re.search(
+                    r"\b(?:is|iss|ye|yeh|apne|mere)\s+(?:project|repo|codebase|folder)\b.*\b(?:batao|samjhao|explain|kya\s+hai|kya\s+karta)\b",
+                    normalized,
+                )
+            )
         )
         mentioned_files = re.findall(
             r"(?<![\w])([\w.\\/-]+\.[a-zA-Z0-9]{1,12})(?![\w])",
@@ -97,9 +114,10 @@ class LocalFallbackMixin:
                 text,
                 "I will inspect the requested file and analyze it without printing raw content to the terminal.",
             )
-        if analysis_intent and re.search(
-            r"\b(?:codebase|project|repository|repo|structure|workspace)\b",
-            normalized,
+        if project_overview_intent or (
+            analysis_intent
+            and re.search(r"\b(?:codebase|project|repository|repo|structure|workspace)\b", normalized)
+            and not re.search(r"\b(?:project\s+management|a\s+project|any\s+project)\b", normalized)
         ):
             return self._inspect(
                 ["."],

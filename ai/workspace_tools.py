@@ -98,6 +98,10 @@ CORE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 "old_text": {"type": "string", "description": "Exact existing text block to replace."},
                 "new_text": {"type": "string", "description": "Replacement text block."},
                 "explanation": {"type": "string", "description": "Short explanation of the change."},
+                "continue_after_result": {
+                    "type": "boolean",
+                    "description": "True if you must run tests or edit more files after this change is applied.",
+                },
             },
             "required": ["path", "old_text", "new_text"],
         },
@@ -114,6 +118,10 @@ CORE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 "path": {"type": "string", "description": "Target file path."},
                 "content": {"type": "string", "description": "Complete file contents."},
                 "explanation": {"type": "string", "description": "Short explanation of the file."},
+                "continue_after_result": {
+                    "type": "boolean",
+                    "description": "True if you must run tests or edit more files after this file is written.",
+                },
             },
             "required": ["path", "content"],
         },
@@ -216,6 +224,7 @@ class WorkspaceToolExecutor:
         self.native_shell_enabled = native_shell_enabled
         self.taint = taint
         self.max_file_chars = max_file_chars
+        self.staged_files: dict[Path, str] = {}
 
     def _resolve_allowed(self, raw_path: str) -> tuple[Path | None, str]:
         cleaned = (raw_path or ".").strip().strip("\"'")
@@ -306,7 +315,8 @@ class WorkspaceToolExecutor:
         all_lines = text.splitlines()
         total = len(all_lines)
         start = max(1, int(args.get("start_line") or 1))
-        end = min(total, max(start, int(args.get("end_line") or (start + 249))))
+        default_span = 800 if self.max_file_chars >= 32_000 else 250
+        end = min(total, max(start, int(args.get("end_line") or (start + default_span - 1))))
         selected = all_lines[start - 1 : end]
         numbered = "\n".join(f"{idx:>4} | {line}" for idx, line in enumerate(selected, start=start))
         if len(numbered) > self.max_file_chars:
@@ -381,7 +391,7 @@ class WorkspaceToolExecutor:
                 if item.is_file() and item.suffix.lower() not in BINARY_SUFFIXES and not _is_sensitive_file(item):
                     if fnmatch.fnmatch(item.name, file_glob):
                         candidates.append(item)
-                if len(candidates) >= 400:
+                if len(candidates) >= 2000:
                     break
 
         hits: list[str] = []
@@ -397,9 +407,9 @@ class WorkspaceToolExecutor:
             for line_no, line in enumerate(content.splitlines(), start=1):
                 if matcher.search(line):
                     hits.append(f"{rel}:{line_no}: {line.strip()[:160]}")
-                    if len(hits) >= 50:
+                    if len(hits) >= 100:
                         break
-            if len(hits) >= 50:
+            if len(hits) >= 100:
                 break
 
         if not hits:
@@ -424,6 +434,7 @@ class WorkspaceToolExecutor:
         old_text = str(args.get("old_text", ""))
         new_text = str(args.get("new_text", ""))
         explanation = str(args.get("explanation", "")).strip()
+        cont = bool(args.get("continue_after_result", False))
 
         if not raw_path:
             return ToolStepOutcome(observation="edit_file requires a target 'path'.", recoverable_error=True)
@@ -431,13 +442,16 @@ class WorkspaceToolExecutor:
         if err or target is None:
             return ToolStepOutcome(observation=err, recoverable_error=True)
 
-        if not target.exists():
+        in_memory = target in self.staged_files
+        if not in_memory and not target.exists():
             if not old_text:
+                self.staged_files[target] = new_text
                 return ToolStepOutcome(
                     proposed_action=AgentAction(
                         action="code_write",
                         files=[FileWrite(path=raw_path, content=new_text)],
                         message=explanation or f"Prepared new file `{raw_path}`.",
+                        continue_after_result=cont,
                     )
                 )
             return ToolStepOutcome(
@@ -445,10 +459,13 @@ class WorkspaceToolExecutor:
                 recoverable_error=True,
             )
 
-        try:
-            existing = target.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            return ToolStepOutcome(observation=f"Could not read '{raw_path}': {exc}", recoverable_error=True)
+        if in_memory:
+            existing = self.staged_files[target]
+        else:
+            try:
+                existing = target.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                return ToolStepOutcome(observation=f"Could not read '{raw_path}': {exc}", recoverable_error=True)
 
         if not old_text:
             return ToolStepOutcome(
@@ -467,11 +484,13 @@ class WorkspaceToolExecutor:
                 updated_norm = norm_existing.replace(norm_old, norm_new, 1)
                 if "\r\n" in existing:
                     updated_norm = updated_norm.replace("\n", "\r\n")
+                self.staged_files[target] = updated_norm
                 return ToolStepOutcome(
                     proposed_action=AgentAction(
                         action="code_write",
                         files=[FileWrite(path=raw_path, content=updated_norm)],
                         message=explanation or f"Prepared surgical update for `{raw_path}`.",
+                        continue_after_result=cont,
                     )
                 )
             return ToolStepOutcome(
@@ -492,11 +511,13 @@ class WorkspaceToolExecutor:
             )
 
         updated = existing.replace(old_text, new_text, 1)
+        self.staged_files[target] = updated
         return ToolStepOutcome(
             proposed_action=AgentAction(
                 action="code_write",
                 files=[FileWrite(path=raw_path, content=updated)],
                 message=explanation or f"Prepared surgical update for `{raw_path}`.",
+                continue_after_result=cont,
             )
         )
 
@@ -504,17 +525,20 @@ class WorkspaceToolExecutor:
         raw_path = str(args.get("path", "")).strip()
         content = str(args.get("content", ""))
         explanation = str(args.get("explanation", "")).strip()
+        cont = bool(args.get("continue_after_result", False))
         if not raw_path:
             return ToolStepOutcome(observation="write_file requires a target 'path'.", recoverable_error=True)
         target, err = self._resolve_allowed(raw_path)
         if err or target is None:
             return ToolStepOutcome(observation=err, recoverable_error=True)
 
+        self.staged_files[target] = content
         return ToolStepOutcome(
             proposed_action=AgentAction(
                 action="code_write",
                 files=[FileWrite(path=raw_path, content=content)],
                 message=explanation or f"Prepared `{raw_path}` for diff review.",
+                continue_after_result=cont,
             )
         )
 

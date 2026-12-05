@@ -29,6 +29,7 @@ class AgentRun:
     cwd: str = ""
     run_id: str = ""
     _seen: set[str] = field(default_factory=set)
+    _write_keys: set[str] = field(default_factory=set)
     _persisted_finish: bool = False
 
     def __post_init__(self) -> None:
@@ -99,6 +100,8 @@ class AgentRun:
                 "Review the results before starting another attempt.",
             )
         self._seen.add(key)
+        if action.action == "code_write":
+            self._write_keys.add(key)
         self.steps += 1
         self.pending = action
         if self.state_store is not None:
@@ -125,7 +128,16 @@ class AgentRun:
         if self.stopped or self.pending is None:
             return False
         action, self.pending = self.pending, None
-        output_text = str(result.output)[-6000:]
+        if action.action == "code_write" and getattr(result, "success", False):
+            # File state changed on disk: allow re-running verification commands (e.g. pytest)
+            # while still preventing identical repeated writes.
+            self._seen = set(self._write_keys)
+        obs_limit = (
+            32_000
+            if (self.mode is not None and getattr(self.mode, "prompt_tokens", 0) >= 64_000)
+            else 6000
+        )
+        output_text = str(result.output)[-obs_limit:]
         cmd_or_tool = action.command or f"{action.tool} {action.tool_args}".strip()
         self.taint.observe_action_output(action.action, cmd_or_tool, output_text)
         self.observations.append(

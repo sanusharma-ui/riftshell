@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ai.desktop_settings import resolve_active_workspace_root
 from ai.provider_runtime import PROVIDER_RUNTIME
 from ai.safety import SafetyPolicy
 from core.base import CommandResult
@@ -526,11 +527,12 @@ class TerminalSession(QWidget):
 
     def _build_slash_context(self) -> SlashContext:
         raw_ws = self.preferences.get("workspace_root")
-        ws_root = (
+        configured_ws = (
             Path(str(raw_ws)).expanduser().resolve(strict=False)
             if raw_ws
             else (self.shell.ctx.workspace_root or self.shell.ctx.cwd)
         )
+        ws_root = resolve_active_workspace_root(configured_ws, self.shell.ctx.cwd)
         plugin_by_name: dict[str, list[str]] = {}
         plugin_cmds: set[str] = set()
         builtin_names = {

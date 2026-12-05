@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import urllib.error
 import urllib.request
@@ -9,8 +10,10 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
-from ai.modes import OutputBudgetError
+from ai.modes import CONTEXT_256K, OutputBudgetError, estimated_tokens
 from ai.providers.base import ProviderTurnResult, ToolCall, ToolSpec
+
+_REASONING_TAGS_RE = re.compile(r"<(?:think|thought)>.*?</(?:think|thought)>", re.DOTALL | re.IGNORECASE)
 
 
 def call_ollama(
@@ -77,12 +80,31 @@ def call_ollama(
         except json.JSONDecodeError as exc:
             raise RuntimeError("Ollama returned an invalid HTTP response.") from exc
 
-    def _build_generate_body(use_format_json: bool) -> dict[str, Any]:
+    def _desired_num_ctx() -> int | None:
+        env_ctx = os.getenv("OLLAMA_NUM_CTX", "").strip()
+        if env_ctx:
+            try:
+                parsed = int(env_ctx)
+                if parsed >= 2048:
+                    return min(CONTEXT_256K, parsed)
+            except ValueError:
+                pass
+        needed = estimated_tokens(prompt) + max_output_tokens + 1024
+        if needed > 4096:
+            return min(CONTEXT_256K, max(8192, needed))
+        return None
+
+    def _build_generate_body(use_format_json: bool, *, include_num_ctx: bool = True) -> dict[str, Any]:
+        options: dict[str, Any] = {"temperature": 0.1, "num_predict": max_output_tokens}
+        if include_num_ctx:
+            num_ctx = _desired_num_ctx()
+            if num_ctx is not None:
+                options["num_ctx"] = num_ctx
         body: dict[str, Any] = {
             "model": model,
             "prompt": prompt,
             "stream": False,
-            "options": {"temperature": 0.1, "num_predict": max_output_tokens},
+            "options": options,
         }
         if system_text:
             body["system"] = system_text
@@ -90,7 +112,16 @@ def call_ollama(
             body["format"] = "json"
         return body
 
-    response_payload = _post(_build_generate_body(use_format_json=True))
+    try:
+        response_payload = _post(_build_generate_body(use_format_json=True, include_num_ctx=True))
+    except RuntimeError as exc:
+        # If a smaller local GPU rejects a large `num_ctx` allocation, fall back gracefully.
+        if _desired_num_ctx() is not None and any(
+            tok in str(exc).lower() for tok in ("memory", "context", "ctx", "alloc", "http 500")
+        ):
+            response_payload = _post(_build_generate_body(use_format_json=True, include_num_ctx=False))
+        else:
+            raise
     if response_payload.get("error"):
         raise RuntimeError(str(response_payload["error"]))
 
@@ -112,14 +143,18 @@ def call_ollama(
 
     if response_payload.get("done_reason") == "length" and not calls:
         raise OutputBudgetError(output_budget_message, partial_text=text)
+    if "<think>" in text.lower() or "<thought>" in text.lower():
+        cleaned = _REASONING_TAGS_RE.sub("", text).strip()
+        if cleaned:
+            text = cleaned
+    if not calls and tools and not conversation and text.strip():
+        from ai.runtime.envelope import extract_json_tool_calls
+
+        calls = extract_json_tool_calls(text)
     if calls:
         return ProviderTurnResult(text=text, tool_calls=calls, finish_reason="tool_calls")
     if not text.strip():
         raise RuntimeError("Ollama returned an empty response.")
-    if "<think>" in text and "</think>" in text:
-        cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-        if cleaned:
-            text = cleaned
     return ProviderTurnResult(text=text, finish_reason="stop")
 
 

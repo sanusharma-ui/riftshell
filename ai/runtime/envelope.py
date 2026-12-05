@@ -3,8 +3,16 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from collections.abc import Iterable
 from typing import Any
+
+from ai.providers.base import ToolCall
+
+_REASONING_RE = re.compile(r"<(?:think|thought)>.*?</(?:think|thought)>", re.DOTALL | re.IGNORECASE)
+_NATIVE_WORKSPACE_TOOL_NAMES: frozenset[str] = frozenset(
+    {"read_file", "list_dir", "search_code", "edit_file", "write_file", "run_shell", "check_health"}
+)
 
 
 def decode_json_value(text: str) -> Any:
@@ -28,10 +36,81 @@ def decode_json_value(text: str) -> Any:
             return None
 
 
+def _is_workspace_tool_name(name: str) -> bool:
+    lowered = (name or "").strip().lower()
+    return lowered in _NATIVE_WORKSPACE_TOOL_NAMES or lowered.startswith("mcp__")
+
+
+def _parse_single_tool_call_dict(item: Any) -> ToolCall | None:
+    if not isinstance(item, dict):
+        return None
+    fn = item.get("function")
+    if isinstance(fn, dict):
+        name = str(fn.get("name", "")).strip()
+        raw_args = fn.get("arguments", {})
+    else:
+        name = str(item.get("tool") or item.get("name") or "").strip()
+        raw_args = item.get("args") if "args" in item else item.get("arguments", {})
+    if not _is_workspace_tool_name(name):
+        return None
+    if isinstance(raw_args, str) and raw_args.strip():
+        try:
+            raw_args = json.loads(raw_args)
+        except json.JSONDecodeError:
+            raw_args = {}
+    if not isinstance(raw_args, dict):
+        raw_args = {}
+    call_id = str(item.get("id") or f"call_{uuid.uuid4().hex[:8]}")
+    return ToolCall(id=call_id, name=name, arguments=dict(raw_args))
+
+
+def extract_json_tool_calls(text: str) -> tuple[ToolCall, ...]:
+    """Extract structured workspace `ToolCall`s emitted in JSON mode (e.g. Gemma 4 / Ollama)."""
+    if not text or not text.strip():
+        return ()
+    cleaned = _REASONING_RE.sub("", text.strip()).strip() or text.strip()
+    value = decode_json_value(cleaned)
+    for _ in range(2):
+        if not isinstance(value, str):
+            break
+        decoded = decode_json_value(value)
+        if decoded is None:
+            break
+        value = decoded
+
+    if isinstance(value, list):
+        calls = [tc for item in value if (tc := _parse_single_tool_call_dict(item)) is not None]
+        return tuple(calls)
+    if not isinstance(value, dict):
+        return ()
+
+    act = str(value.get("action", "")).strip().lower()
+    # Preserve `{"action": "tool", "tool": "browser"|"pc"|"run_command", ...}` unless
+    # the model explicitly named one of the native workspace/MCP tools!
+    if act in {"tool_call", "function_call"} or (
+        act == "tool" and _is_workspace_tool_name(str(value.get("tool") or value.get("name") or ""))
+    ):
+        tc = _parse_single_tool_call_dict(value)
+        return (tc,) if tc is not None else ()
+
+    if act == "tool_calls" or "tool_calls" in value or "calls" in value:
+        raw_list = value.get("tool_calls") or value.get("calls")
+        if isinstance(raw_list, list):
+            calls = [tc for item in raw_list if (tc := _parse_single_tool_call_dict(item)) is not None]
+            if calls:
+                return tuple(calls)
+
+    if not act and ("name" in value or "tool" in value):
+        tc = _parse_single_tool_call_dict(value)
+        if tc is not None:
+            return (tc,)
+    return ()
+
+
 def extract_json_envelope(text: str, command_names: Iterable[str] | None = None) -> dict[str, Any]:
     """Return the structured action dict from model output without leaking raw JSON into chat."""
     original = text.strip()
-    cleaned = re.sub(r"<think>.*?</think>", "", original, flags=re.DOTALL).strip()
+    cleaned = _REASONING_RE.sub("", original).strip()
     candidate_text = cleaned if cleaned else original
     value = decode_json_value(candidate_text)
 

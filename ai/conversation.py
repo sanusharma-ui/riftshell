@@ -8,14 +8,37 @@ from ai.actions import AgentAction
 WORKSPACE_HANDOFF = "[[ORBIT_WORKSPACE]]"
 
 
-def conversation_action(text: str, *, truncated: bool = False) -> AgentAction | None:
+_REASONING_TAGS = re.compile(r"<(?:think|thought)>.*?</(?:think|thought)>", re.DOTALL | re.IGNORECASE)
+_LOCAL_PROJECT_REF = re.compile(
+    r"\b(?:this|my|our|current|the|is|iss|ye|yeh)\s+(?:project|repo|repository|codebase|workspace|folder|directory|app|application)\b|"
+    r"\b(?:project|repo|codebase|folder)\s+(?:ke\s+baare|ko\s+samjhao|kya\s+hai|kya\s+karta)\b",
+    re.IGNORECASE,
+)
+
+
+def strip_reasoning_blocks(text: str) -> str:
+    """Remove `<think>...</think>` and `<thought>...</thought>` blocks emitted by reasoning models."""
+    cleaned = _REASONING_TAGS.sub("", text).strip()
+    return cleaned if cleaned else text.strip()
+
+
+def conversation_action(text: str, *, truncated: bool = False, user_text: str = "") -> AgentAction | None:
     """Only produce a reply or an empty handoff; never return model effects."""
-    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-    answer = cleaned if cleaned else text.strip()
+    answer = strip_reasoning_blocks(text)
     if not answer:
         return None
     if WORKSPACE_HANDOFF in answer or answer.startswith("[[ORBIT_") or WORKSPACE_HANDOFF.startswith(answer):
         return AgentAction("inspect") if not truncated else None
+
+    # Guard against models in conversation mode hallucinating about RiftShell itself when the
+    # user actually asked about *their* active project/folder without naming RiftShell.
+    if (
+        not truncated
+        and user_text
+        and _LOCAL_PROJECT_REF.search(user_text)
+        and not re.search(r"\b(?:riftshell|orbit)\b", user_text, re.IGNORECASE)
+    ):
+        return AgentAction("inspect")
 
     # If the model attempted to propose an action, explain shell execution, or deflect a system query in conversational mode,
     # hand off to the workspace planner so RiftShell can actually execute it in the terminal.

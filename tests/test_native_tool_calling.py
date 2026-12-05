@@ -260,5 +260,283 @@ class WorkspaceToolsAndMultiHopLoopTests(unittest.TestCase):
                 self.assertNotIn("google.generativeai", content, f"Legacy SDK found in {py_file}")
 
 
+class ActiveDirectoryAndLocalLLM256KTests(unittest.TestCase):
+    """Tests for active `cwd` project scoping, 256K Agentic context, and Local/Colab LLMs (e.g. Gemma 4)."""
+
+    def test_cd_outside_default_workspace_inspects_active_project_not_riftshell(self):
+        with tempfile.TemporaryDirectory() as riftshell_dir, tempfile.TemporaryDirectory() as external_dir, tempfile.TemporaryDirectory() as forbidden_dir:
+            rift_root = Path(riftshell_dir)
+            (rift_root / "README.md").write_text("# RiftShell Host App\n", encoding="utf-8")
+
+            active_proj = Path(external_dir) / "ai-chatbot"
+            active_proj.mkdir(parents=True)
+            (active_proj / "package.json").write_text('{"name": "ai-chatbot", "version": "1.0.0"}\n', encoding="utf-8")
+            (active_proj / "src").mkdir()
+            (active_proj / "src" / "bot.js").write_text("export function startBot() { return true; }\n", encoding="utf-8")
+
+            secret_file = Path(forbidden_dir) / "secret.txt"
+            secret_file.write_text("TOP_SECRET", encoding="utf-8")
+
+            mem_file = rift_root / "mem.json"
+            cfg = SimpleNamespace(
+                ai_provider="ollama",
+                ai_provider_order=("ollama",),
+                gemini_api_key="",
+                gemini_model="gemini-3.8-flash",
+                groq_api_key="",
+                groq_model="llama-3.3-70b-versatile",
+                ollama_base_url="http://127.0.0.1:11434",
+                ollama_model="gemma4:latest",
+                ollama_timeout_seconds=10,
+                workspace_root=rift_root,
+                allow_outside_workspace=False,
+                ai_memory_enabled=True,
+                ai_memory_path=str(mem_file),
+            )
+            # Mirror desktop MainWindow session: starts in rift_root, then PowerShell `cd` updates shell.ctx.cwd
+            shell = Shell(start_dir=rift_root)
+            shell.ctx.cwd = active_proj
+            planner = AgentPlanner(
+                cfg,
+                shell.registry.all_names(),
+                shell.registry.catalog_entries(),
+                current_dir_provider=lambda: shell.ctx.cwd,
+            )
+            # Seed old RiftShell conversation history in the old workspace directory
+            planner.memory.add("user", "what is this?", cwd=rift_root)
+            planner.memory.add("assistant", "RiftShell is a Windows terminal.", cwd=rift_root)
+
+            sent_prompts: list[str] = []
+            responses = [
+                # Even if a local model forgets [[ORBIT_WORKSPACE]] and tries to talk about RiftShell:
+                json.dumps({"response": "<thought>Thinking...</thought>RiftShell is a lightweight terminal..."}).encode("utf-8"),
+                # Second call receives real inspected files from `ai-chatbot`!
+                json.dumps({
+                    "response": json.dumps({
+                        "action": "respond",
+                        "message": "This project (`ai-chatbot`) is a JavaScript bot with `package.json` and `src/bot.js`.",
+                    })
+                }).encode("utf-8"),
+            ]
+
+            class _Resp:
+                def __init__(self, body: bytes):
+                    self._body = body
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+                def read(self):
+                    return self._body
+
+            def fake_urlopen(req, timeout=10):
+                payload = json.loads(req.data.decode("utf-8"))
+                sent_prompts.append(payload["prompt"])
+                return _Resp(responses.pop(0))
+
+            from unittest.mock import patch
+
+            with patch("ai.llm.urllib.request.urlopen", side_effect=fake_urlopen):
+                action = planner.plan("can you explain me about this project")
+
+            self.assertEqual(action.action, "respond")
+            self.assertIn("ai-chatbot", action.message)
+            # Workspace prompt must contain ai-chatbot files and exclude old RiftShell chat history
+            workspace_prompt = sent_prompts[-1]
+            self.assertIn("package.json", workspace_prompt)
+            self.assertIn("startBot", workspace_prompt)
+            self.assertNotIn("RiftShell is a Windows terminal.", workspace_prompt)
+
+            # Traversal outside `active_proj` must STILL be blocked!
+            executor = WorkspaceToolExecutor(
+                workspace_root=planner.effective_workspace_root(active_proj),
+                current_dir=active_proj,
+                allow_outside_workspace=False,
+            )
+            blocked = executor.execute_call(
+                ToolCall(id="x1", name="read_file", arguments={"path": str(secret_file)})
+            )
+            self.assertTrue(blocked.recoverable_error)
+            self.assertIn("Blocked path outside AI workspace", blocked.observation)
+
+    def test_ollama_gemma4_json_tool_calls_batched_edits_and_256k_num_ctx(self):
+        from unittest.mock import patch
+
+        from ai.desktop_settings import load_mode_preferences
+        from ai.modes import CONTEXT_256K, OrbitMode, default_modes, encode_modes
+
+        self.assertEqual(CONTEXT_256K, 262_144)
+        modes = default_modes()
+        agentic = next(m for m in modes if m.name == "Agentic")
+        self.assertEqual(agentic.prompt_tokens, CONTEXT_256K)
+        self.assertEqual(agentic.output_tokens, 16_384)
+        self.assertGreaterEqual(agentic.max_steps, 40)
+
+        # Legacy 8K Agentic preset in QSettings upgrades automatically to 256K
+        class _FakeQSettings:
+            def __init__(self, data: dict):
+                self._d = data
+
+            def contains(self, k: str) -> bool:
+                return k in self._d
+
+            def value(self, k: str, default=None, type=None):
+                return self._d.get(k, default)
+
+        legacy_agentic = OrbitMode(
+            name="Agentic", prompt_tokens=8000, output_tokens=1024,
+            history_turns=6, max_files=8, file_chars=6000, max_steps=12,
+            inspection_passes=3, compact_prompt=True,
+        )
+        with patch.dict("os.environ", {"AI_MODE": ""}, clear=False):
+            upgraded_modes, selected = load_mode_preferences(
+                settings=_FakeQSettings({"ai/modes": encode_modes((OrbitMode(), legacy_agentic))})
+            )
+        self.assertEqual(selected.name, "Agentic")
+        self.assertEqual(selected.prompt_tokens, CONTEXT_256K)
+        self.assertEqual(upgraded_modes[1].prompt_tokens, CONTEXT_256K)
+
+        # Simulate Gemma 4 over Colab ngrok using `<thought>` + JSON `tool_call` / `tool_calls`
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.py").write_text("VAL_A = 1\n", encoding="utf-8")
+            (root / "b.py").write_text("VAL_B = 2\n", encoding="utf-8")
+            big_readme = "# Big Doc\n" + ("context line for 256k window\n" * 600)
+            (root / "README.md").write_text(big_readme, encoding="utf-8")
+
+            cfg = SimpleNamespace(
+                ai_provider="ollama",
+                ai_provider_order=("ollama",),
+                gemini_api_key="",
+                gemini_model="gemini-3.8-flash",
+                groq_api_key="",
+                groq_model="llama-3.3-70b-versatile",
+                ollama_base_url="https://colab-gpu.ngrok-free.app",
+                ollama_model="gemma4:27b",
+                ollama_timeout_seconds=30,
+                workspace_root=root,
+                allow_outside_workspace=False,
+                ai_memory_enabled=False,
+                orbit_mode=agentic,
+            )
+            shell = Shell(start_dir=root, workspace_root=root, allow_outside_workspace=False)
+            planner = AgentPlanner(
+                cfg,
+                shell.registry.all_names(),
+                shell.registry.catalog_entries(),
+                current_dir_provider=lambda: root,
+            )
+
+            captured_payloads: list[dict] = []
+            ollama_turns = [
+                # 1. Conversation triage hands off cleanly even with <thought>
+                {"response": "<thought>Needs workspace files.</thought>[[ORBIT_WORKSPACE]]"},
+                # 2. Model reads README.md + a.py + b.py in parallel via JSON tool_calls
+                {
+                    "response": (
+                        "<thought>Let me read all three files first.</thought>"
+                        + json.dumps({
+                            "action": "tool_calls",
+                            "calls": [
+                                {"tool": "read_file", "args": {"path": "README.md"}},
+                                {"tool": "read_file", "args": {"path": "a.py"}},
+                                {"tool": "read_file", "args": {"path": "b.py"}},
+                            ],
+                        })
+                    )
+                },
+                # 3. Model applies surgical edits to BOTH a.py and b.py in a single turn
+                {
+                    "response": (
+                        "<thought>Updating both constants.</thought>"
+                        + json.dumps({
+                            "action": "tool_calls",
+                            "calls": [
+                                {
+                                    "tool": "edit_file",
+                                    "args": {
+                                        "path": "a.py",
+                                        "old_text": "VAL_A = 1",
+                                        "new_text": "VAL_A = 10",
+                                        "explanation": "Updated VAL_A.",
+                                        "continue_after_result": True,
+                                    },
+                                },
+                                {
+                                    "tool": "edit_file",
+                                    "args": {
+                                        "path": "b.py",
+                                        "old_text": "VAL_B = 2",
+                                        "new_text": "VAL_B = 20",
+                                        "explanation": "Updated VAL_B.",
+                                        "continue_after_result": True,
+                                    },
+                                },
+                            ],
+                        })
+                    )
+                },
+            ]
+
+            class _Resp:
+                def __init__(self, payload: dict):
+                    self._raw = json.dumps(payload).encode("utf-8")
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+                def read(self):
+                    return self._raw
+
+            def fake_urlopen(req, timeout=30):
+                captured_payloads.append(json.loads(req.data.decode("utf-8")))
+                return _Resp(ollama_turns.pop(0))
+
+            with patch("ai.llm.urllib.request.urlopen", side_effect=fake_urlopen):
+                action = planner.plan("Update the constants across the codebase")
+
+            self.assertEqual(action.action, "code_write")
+            self.assertTrue(action.continue_after_result)
+            self.assertEqual(
+                action.files,
+                [
+                    FileWrite(path="a.py", content="VAL_A = 10\n"),
+                    FileWrite(path="b.py", content="VAL_B = 20\n"),
+                ],
+            )
+            # Large prompt + 16K output budget automatically scales Ollama `num_ctx` > 4096
+            self.assertGreaterEqual(captured_payloads[-1]["options"].get("num_ctx", 0), 8192)
+
+    def test_agent_run_allows_verification_command_rerun_after_code_write(self):
+        from ai.actions import AgentAction
+        from ai.agent_run import AgentRun
+
+        run = AgentRun("Run pytest, fix bug, and re-run pytest", max_steps=10)
+        step1 = run.accept(AgentAction("shell", command="run pytest -q", continue_after_result=True))
+        self.assertEqual(step1.action, "shell")
+        run.observe(SimpleNamespace(success=False, output="1 failed"))
+
+        step2 = run.accept(
+            AgentAction(
+                "code_write",
+                files=[FileWrite(path="app.py", content="fixed = True\n")],
+                continue_after_result=True,
+            )
+        )
+        self.assertEqual(step2.action, "code_write")
+        run.observe(SimpleNamespace(success=True, output="Written app.py"))
+
+        # Re-running `run pytest -q` after a file write must be permitted!
+        step3 = run.accept(AgentAction("shell", command="run pytest -q", continue_after_result=False))
+        self.assertEqual(step3.action, "shell")
+        self.assertFalse(run.stopped)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -67,11 +68,14 @@ class MemoryManager:
         except json.JSONDecodeError:
             return []
 
-    def add(self, role: str, content: str) -> None:
+    def add(self, role: str, content: str, *, cwd: str | Path | None = None) -> None:
         if not self.enabled:
             return
         history = self.load()
-        history.append({"role": role, "content": compact_memory_content(role, content)})
+        entry: dict[str, str] = {"role": role, "content": compact_memory_content(role, content)}
+        if cwd is not None and str(cwd).strip():
+            entry["cwd"] = str(Path(cwd).resolve(strict=False))
+        history.append(entry)
         max_messages = self.limit * 2
         if len(history) > max_messages:
             history = history[-max_messages:]
@@ -80,8 +84,40 @@ class MemoryManager:
         with open(self.path, "w", encoding="utf-8") as handle:
             json.dump(history, handle, indent=2)
 
-    def format_for_prompt(self, turns: int | None = None, *, token_budget: int | None = None) -> str:
-        history = self.load()
+    @staticmethod
+    def _matches_cwd(entry_cwd: str | None, active_cwd: str | Path | None, default_root: str | Path | None) -> bool:
+        if active_cwd is None:
+            return True
+        active_norm = os.path.normcase(str(Path(active_cwd).resolve(strict=False)))
+        if not entry_cwd:
+            if default_root is None:
+                return True
+            def_norm = os.path.normcase(str(Path(default_root).resolve(strict=False)))
+            return active_norm == def_norm or active_norm.startswith(def_norm + os.sep)
+        entry_norm = os.path.normcase(str(Path(entry_cwd).resolve(strict=False)))
+        return (
+            entry_norm == active_norm
+            or entry_norm.startswith(active_norm + os.sep)
+            or active_norm.startswith(entry_norm + os.sep)
+        )
+
+    def format_for_prompt(
+        self,
+        turns: int | None = None,
+        *,
+        token_budget: int | None = None,
+        current_cwd: str | Path | None = None,
+        default_root: str | Path | None = None,
+    ) -> str:
+        raw_history = self.load()
+        if current_cwd is not None:
+            history = [
+                msg
+                for msg in raw_history
+                if self._matches_cwd(msg.get("cwd"), current_cwd, default_root)
+            ]
+        else:
+            history = raw_history
         if turns is not None:
             starts = [index for index, msg in enumerate(history) if msg.get("role") == "user"]
             history = history[starts[max(0, len(starts) - turns)] :] if turns > 0 and starts else []

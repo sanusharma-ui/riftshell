@@ -27,7 +27,11 @@ from PySide6.QtWidgets import (
 )
 
 from ai.agent_run import AgentRun
-from ai.desktop_settings import load_desktop_config, load_mode_preferences
+from ai.desktop_settings import (
+    load_desktop_config,
+    load_mode_preferences,
+    resolve_active_workspace_root,
+)
 from ai.provider_runtime import PROVIDER_RUNTIME
 from ai.safety import SafetyPolicy
 from ui.input_router import pending_action_reply
@@ -272,6 +276,21 @@ class OrbitPanel(QFrame):
         self.thinking_indicator.setText(f"THINKING  {frames[self.thinking_frame % len(frames)]}")
         self.thinking_frame += 1
 
+    def _active_session(self, fallback=None):
+        return self.task_session or self.session_provider() or fallback
+
+    def _active_native_context(self, fallback=None) -> str:
+        sess = self._active_session(fallback)
+        if sess is None:
+            return ""
+        provider = getattr(sess.shell, "native_context_provider", None)
+        if callable(provider):
+            return provider()
+        native = getattr(sess, "native", None)
+        if native is not None and callable(getattr(native, "context_summary", None)):
+            return native.context_summary()
+        return ""
+
     def _ensure_planner(self, session):
         config_loader = _mw_attr("load_desktop_config", load_desktop_config)
         if self.planner is None:
@@ -288,10 +307,17 @@ class OrbitPanel(QFrame):
                 command_names=session.shell.registry.all_names(),
                 command_catalog=session.shell.registry.catalog_entries(),
                 command_metadata=session.shell.registry.list_metadata(),
-                current_dir_provider=lambda: session.shell.ctx.cwd,
-                last_output_provider=lambda: session.shell.ctx.last_output,
+                current_dir_provider=lambda fallback=session: self._active_session(fallback).shell.ctx.cwd,
+                last_output_provider=lambda fallback=session: self._active_session(fallback).shell.ctx.last_output,
                 cancelled=lambda: bool(self.task and self.task.stopped),
-                native_context_provider=getattr(session.shell, "native_context_provider", None),
+                native_context_provider=(
+                    (lambda fallback=session: self._active_native_context(fallback))
+                    if (
+                        getattr(session.shell, "native_context_provider", None) is not None
+                        or getattr(session, "native", None) is not None
+                    )
+                    else None
+                ),
             )
         else:
             try:
@@ -339,8 +365,8 @@ class OrbitPanel(QFrame):
         try:
             from ai.runtime.state_store import RunStateStore
 
-            ws_root = getattr(getattr(planner, "config", None), "workspace_root", None) or session.shell.ctx.cwd
-            resolved_ws = Path(ws_root).resolve(strict=False)
+            raw_ws = getattr(getattr(planner, "config", None), "workspace_root", None) or session.shell.ctx.cwd
+            resolved_ws = resolve_active_workspace_root(raw_ws, session.shell.ctx.cwd)
             if not (os.environ.get("PYTEST_CURRENT_TEST") and resolved_ws == Path.cwd().resolve(strict=False)):
                 state_store = RunStateStore(resolved_ws)
         except Exception:

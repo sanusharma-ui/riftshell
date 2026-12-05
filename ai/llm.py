@@ -42,6 +42,7 @@ from ai.runtime import (
     compact_memory_content,
     decode_json_value,
     extract_json_envelope,
+    extract_json_tool_calls,
     resolve_tool_calls_turn,
 )
 from ai.security.taint import TaintTracker
@@ -94,7 +95,7 @@ class AgentPlanner(LocalFallbackMixin):
         if getattr(sys, "frozen", False):
             default_memory = str(Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "RiftShell" / "orbit_memory.json")
         memory_path = getattr(self.config, "ai_memory_path", os.getenv("AI_MEMORY_PATH", default_memory))
-        memory_turns = int(getattr(self.config, "ai_memory_recent_turns", os.getenv("AI_MEMORY_RECENT_TURNS", 12)))
+        memory_turns = int(getattr(self.config, "ai_memory_recent_turns", os.getenv("AI_MEMORY_RECENT_TURNS", 40)))
 
         self.memory = MemoryManager(path=memory_path, limit=memory_turns, enabled=memory_enabled)
         from ai.knowledge_brain import CommandKnowledgeBrain
@@ -153,6 +154,27 @@ class AgentPlanner(LocalFallbackMixin):
         self._pending_request: str | None = None
         self._execute_mode = False
         self.taint = TaintTracker()
+
+    def effective_workspace_root(self, current_dir: Path | None = None) -> Path:
+        """Return the active workspace boundary for ``current_dir``.
+
+        If ``current_dir`` is inside ``self.config.workspace_root``, retain the full repo root.
+        If the user navigated their terminal session to another folder (e.g. ``D:\\test\\ai-chatbot``),
+        adopt ``current_dir`` as the bounded project root so Orbit reads/edits the active project
+        while still blocking ``../..`` traversal outside that directory.
+        """
+        cfg_root = Path(self.config.workspace_root).expanduser().resolve(strict=False)
+        raw_cur = current_dir
+        if raw_cur is None and self.current_dir_provider is not None:
+            raw_cur = self.current_dir_provider()
+        if raw_cur is None:
+            return cfg_root
+        cur = Path(raw_cur).expanduser().resolve(strict=False)
+        try:
+            cur.relative_to(cfg_root)
+            return cfg_root
+        except ValueError:
+            return cur
 
     def _ensure_provider(self, provider: str) -> None:
         if provider == "gemini" and self._gemini_key and self._gemini is None and not self._gemini_setup_error:
@@ -404,9 +426,18 @@ class AgentPlanner(LocalFallbackMixin):
                 return AgentAction("respond", "I blocked a follow-up edit outside the requested file targets.")
 
         action = self._validate_action(action)
+        current_cwd = self.current_dir_provider() if self.current_dir_provider else self.config.workspace_root
         last = observations[-1]
-        self.memory.add("assistant", f"Execution result: {last.get('action', 'action')}; success={last['success']}")
-        self.memory.add("assistant", f"Proposed next action: {action.action}; {action.message}")
+        self.memory.add(
+            "assistant",
+            f"Execution result: {last.get('action', 'action')}; success={last['success']}",
+            cwd=current_cwd,
+        )
+        self.memory.add(
+            "assistant",
+            f"Proposed next action: {action.action}; {action.message}",
+            cwd=current_cwd,
+        )
         return action
 
     def _request_provider_turn(
@@ -471,7 +502,12 @@ class AgentPlanner(LocalFallbackMixin):
                     if not turn.has_tool_calls and not turn.text.strip():
                         raise RuntimeError("The model returned no readable answer.")
                     if conversation and not turn.has_tool_calls:
-                        conv_check = conversation_action(turn.text)
+                        user_req = (
+                            prompt.split("\n\nUser request:\n")[-1].strip()
+                            if "\n\nUser request:\n" in prompt
+                            else ""
+                        )
+                        conv_check = conversation_action(turn.text, user_text=user_req)
                         if conv_check is None:
                             raise RuntimeError("The model returned no readable answer.")
                     runtime.record(
@@ -489,7 +525,12 @@ class AgentPlanner(LocalFallbackMixin):
                     return turn, list(failures.values()), provider
                 except OutputBudgetError as exc:
                     if conversation:
-                        reply = conversation_action(exc.partial_text, truncated=True)
+                        user_req = (
+                            prompt.split("\n\nUser request:\n")[-1].strip()
+                            if "\n\nUser request:\n" in prompt
+                            else ""
+                        )
+                        reply = conversation_action(exc.partial_text, truncated=True, user_text=user_req)
                         runtime.record(
                             "provider",
                             provider=provider,
@@ -568,7 +609,7 @@ class AgentPlanner(LocalFallbackMixin):
 
     def _tool_specs(self):
         """Core workspace tools plus any read-only MCP tools configured for this workspace."""
-        return get_tool_specs(self.config.workspace_root)
+        return get_tool_specs(self.effective_workspace_root())
 
     def _request_model_action(
         self,
@@ -588,17 +629,25 @@ class AgentPlanner(LocalFallbackMixin):
         )
         if turn is None:
             return None, errors, provider
-        if turn.has_tool_calls and not conversation:
+        extracted_calls = turn.tool_calls
+        if not extracted_calls and not conversation and tools:
+            extracted_calls = extract_json_tool_calls(turn.text)
+        if extracted_calls and not conversation:
             action, loop_errors, loop_provider = resolve_tool_calls_turn(
                 self,
                 base_prompt=prompt,
-                tool_calls=turn.tool_calls,
+                tool_calls=extracted_calls,
                 preferred_provider=provider,
                 max_output_tokens=max_output_tokens,
             )
             return action, errors + loop_errors, loop_provider or provider
         if conversation:
-            return conversation_action(turn.text), errors, provider
+            user_req = (
+                prompt.split("\n\nUser request:\n")[-1].strip()
+                if "\n\nUser request:\n" in prompt
+                else ""
+            )
+            return conversation_action(turn.text, user_text=user_req), errors, provider
         return AgentAction.from_payload(extract_json_envelope(turn.text, self.command_names)), errors, provider
 
     def _provider_key(self, provider: str):
@@ -636,9 +685,10 @@ class AgentPlanner(LocalFallbackMixin):
             return AgentAction("respond", "The selected Orbit inspection budget is reached. Narrow the request or increase the mode's file budget.")
         self._inspection_passes += 1
         current_dir = self.current_dir_provider() if self.current_dir_provider else self.config.workspace_root
+        active_root = self.effective_workspace_root(current_dir)
         inspection = inspect_workspace_paths(
             request.paths or ["."],
-            workspace_root=self.config.workspace_root,
+            workspace_root=active_root,
             current_dir=current_dir,
             allow_outside_workspace=self.config.allow_outside_workspace,
             max_files=files_left,
@@ -647,7 +697,7 @@ class AgentPlanner(LocalFallbackMixin):
             exclude_files=tuple(self._inspected_files),
         )
         self._inspected_files.update(
-            str(self._resolve_workspace_path(path, self.config.workspace_root))
+            str(self._resolve_workspace_path(path, active_root))
             for path in inspection.files
         )
         self._truncated_files.update(inspection.truncated_files)
@@ -747,7 +797,7 @@ class AgentPlanner(LocalFallbackMixin):
                 os.path.normcase(str(self._resolve_workspace_path(file.path, current_dir)))
                 for file in action.files
             }
-            if requested_targets and proposed_targets != requested_targets:
+            if requested_targets and not proposed_targets.issubset(requested_targets):
                 return AgentAction(
                     action="respond",
                     message=(
@@ -938,9 +988,15 @@ class AgentPlanner(LocalFallbackMixin):
         return fallback
 
     def _remember_action(self, user_text: str, action: AgentAction) -> AgentAction:
-        self.memory.add("user", user_text)
+        active_cwd = getattr(self, "_task_origin_dir", None)
+        if active_cwd is None and self.current_dir_provider is not None:
+            try:
+                active_cwd = self.current_dir_provider()
+            except Exception:
+                active_cwd = None
+        self.memory.add("user", user_text, cwd=active_cwd)
         summary = f"Proposed action (execution not confirmed): {action.action}; Command: {action.command or '(none)'}; Response: {action.message}"
-        self.memory.add("assistant", summary)
+        self.memory.add("assistant", summary, cwd=active_cwd)
         return action
 
     def _validate_action(self, action: AgentAction) -> AgentAction:
