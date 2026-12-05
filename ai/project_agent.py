@@ -20,6 +20,7 @@ lines are being read, which patch was applied, and how much work remains.
 """
 from __future__ import annotations
 
+import ast
 import difflib
 import hashlib
 import inspect
@@ -44,9 +45,9 @@ CHUNK_LINES = 160
 MAX_TREE_FILES = 1500
 MAX_TREE_LINES = 220
 OUTLINE_CHARS = 8_000
-MAX_EXPLORE_ROUNDS = 3
-MAX_READS_PER_ROUND = 6
-MAX_STEPS = 10
+MAX_EXPLORE_ROUNDS = 4
+MAX_READS_PER_ROUND = 8
+MAX_STEPS = 20
 MAX_FILE_BYTES = 1_500_000
 
 _AGENT_IGNORED_DIRS = set(IGNORED_DIRECTORIES) | {".riftshell", ".mypy_cache", ".ruff_cache", ".tox", ".next", "target", "out", "coverage", ".gradle"}
@@ -154,6 +155,9 @@ class RoadmapStep:
     title: str
     files: list[str] = field(default_factory=list)
     details: str = ""
+    scope: str = "feature"  # "surgical" | "feature" | "create"
+    requirements: list[str] = field(default_factory=list)
+    references: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -172,10 +176,14 @@ class Roadmap:
         lines = [f"# Roadmap: {self.title}", "", f"**Task:** {self.task}", "", self.summary.strip(), "", "## Steps"]
         for index, step in enumerate(self.steps, start=1):
             files = ", ".join(f"`{f}`" for f in step.files) or "_(model will choose)_"
-            lines.append(f"{index}. **{step.title}** — {files}")
+            scope_tag = f" `[{step.scope}]`" if step.scope and step.scope != "feature" else ""
+            lines.append(f"{index}. **{step.title}**{scope_tag} — {files}")
             if step.details.strip():
                 for detail in step.details.strip().splitlines():
                     lines.append(f"   {detail}")
+            for req in step.requirements:
+                if req.strip():
+                    lines.append(f"   - {req.strip()}")
         return "\n".join(lines).strip() + "\n"
 
     def save(self, root: Path) -> None:
@@ -194,7 +202,11 @@ class Roadmap:
     @classmethod
     def load(cls, path: str | Path) -> Roadmap:
         data = dict(json.loads(Path(path).read_text(encoding="utf-8")))
-        steps = [RoadmapStep(**step) for step in data.pop("steps", [])]
+        step_fields = set(RoadmapStep.__dataclass_fields__)
+        steps = [
+            RoadmapStep(**{k: v for k, v in step.items() if k in step_fields})
+            for step in data.pop("steps", [])
+        ]
         valid = set(cls.__dataclass_fields__) - {"steps"}
         filtered = {k: v for k, v in data.items() if k in valid}
         return cls(steps=steps, **filtered)
@@ -452,6 +464,93 @@ def validate_source(path: str, content: str) -> str:
     return ""
 
 
+def _py_stub_functions(content: str) -> set[str]:
+    """Return names of Python functions/methods whose body is only a stub (pass / ... / NotImplementedError)."""
+    try:
+        tree = ast.parse(content)
+    except SyntaxError:
+        return set()
+    stubs: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = list(node.body)
+            if body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant) and isinstance(body[0].value.value, str):
+                body = body[1:]
+            if not body:
+                stubs.add(node.name)
+                continue
+            if len(body) == 1:
+                stmt = body[0]
+                if isinstance(stmt, ast.Pass):
+                    stubs.add(node.name)
+                elif isinstance(stmt, ast.Expr) and isinstance(getattr(stmt, "value", None), ast.Constant) and stmt.value.value is Ellipsis:
+                    stubs.add(node.name)
+                elif isinstance(stmt, ast.Raise):
+                    exc = getattr(stmt, "exc", None)
+                    name = getattr(exc, "id", "") or getattr(getattr(exc, "func", None), "id", "")
+                    if name == "NotImplementedError":
+                        stubs.add(node.name)
+    return stubs
+
+
+def check_quality_issues(
+    working: dict[str, str],
+    originals: dict[str, str | None],
+    step: RoadmapStep | None = None,
+) -> tuple[dict[str, str], list[str]]:
+    """Return ``(syntax_errors, quality_warnings)`` for modified files before writing."""
+    syntax_errors: dict[str, str] = {}
+    warnings: list[str] = []
+    added_code_lines = 0
+    for rel, content in working.items():
+        if err := validate_source(rel, content):
+            syntax_errors[rel] = err
+            continue
+        before = originals.get(rel) or ""
+        if content == before and originals.get(rel) is not None:
+            continue
+        suffix = Path(rel).suffix.lower()
+        if suffix not in {".md", ".mdx", ".rst", ".txt"}:
+            if any(line.lstrip().startswith("```") for line in content.splitlines()):
+                warnings.append(f"`{rel}` contains stray markdown code fences (```).")
+        before_set = set(before.splitlines())
+        new_lines = [line for line in content.splitlines() if line not in before_set]
+        for line in new_lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", "//", "/*", "*")):
+                if re.search(r"\b(?:TODO|FIXME|PLACEHOLDER)\b", stripped, re.IGNORECASE):
+                    warnings.append(f"`{rel}` introduced a placeholder/TODO comment: `{stripped[:80]}`")
+                continue
+            added_code_lines += 1
+        if suffix in {".py", ".pyw"}:
+            new_stubs = _py_stub_functions(content) - (_py_stub_functions(before) if before else set())
+            if new_stubs:
+                warnings.append(
+                    f"`{rel}` contains stub/empty functions ({', '.join(sorted(new_stubs))}); implement full logic."
+                )
+    if step is not None and not syntax_errors:
+        is_rich_step = step.scope == "create" or (step.scope == "feature" and len(step.requirements) >= 2)
+        if is_rich_step and 0 < added_code_lines < 6:
+            warnings.append(
+                f"Step `{step.title}` produced only {added_code_lines} code line(s) for a `{step.scope}` step; "
+                "provide a complete, production-ready implementation covering all requirements."
+            )
+    return syntax_errors, warnings
+
+
+def _extract_fenced_file_fallback(text: str, target_rel: str) -> list[PatchBlock]:
+    """If creating a brand-new file and the model wrote a fenced code block instead of SEARCH/REPLACE, accept it."""
+    if not text or not target_rel:
+        return []
+    blocks = re.findall(r"```[\w.:/-]*\r?\n(.*?)```", text, flags=re.DOTALL)
+    if not blocks:
+        return []
+    best = max(blocks, key=len)
+    if len(best.strip()) < 10:
+        return []
+    return [PatchBlock(path=target_rel.replace("\\", "/"), search="", replace=best)]
+
+
 # ---------------------------------------------------------------------------
 # Agent
 # ---------------------------------------------------------------------------
@@ -489,14 +588,14 @@ class ProjectAgent:
             self.tree_limit = 70 if primary == "ollama" else 90
             self.outline_chars = 3_000 if primary == "ollama" else 3_500
             self.explore_tokens = 1_536 if primary == "ollama" else 2_048
-            self.patch_tokens = 3_072 if primary == "ollama" else max(4096, min(16_384, output_tokens))
+            self.patch_tokens = max(4096, min(8192, output_tokens if output_tokens >= 4096 else 4096))
         elif primary == "ollama":
-            # T4 / local GPU fast profile: keep KV cache inside VRAM while preserving focused code context.
+            # Keep exploration compact for T4 VRAM while giving code writing generous output headroom.
             self.context_chars = 28_000
             self.tree_limit = 90
             self.outline_chars = 4_000
             self.explore_tokens = 1_536
-            self.patch_tokens = min(max(3_072, output_tokens // 2), 4_096)
+            self.patch_tokens = min(max(4_096, output_tokens), 8_192)
         elif prompt_tokens >= 64_000:
             self.context_chars = min(180_000, prompt_tokens * 2)
             self.tree_limit = MAX_TREE_LINES
@@ -925,13 +1024,17 @@ class ProjectAgent:
             if kind == "change":
                 final_spec = (
                     '"roadmap": {"title": "short title", "summary": "2-4 sentences: what and why", '
-                    '"steps": [{"title": "small concrete step", "files": ["relative/path.py"], '
-                    '"details": "exactly what to change in those files"}]}'
+                    '"steps": [{"title": "concrete step", "scope": "feature|surgical|create", '
+                    '"files": ["relative/path.py"], '
+                    '"references": ["sibling_or_style_file.py"], '
+                    '"requirements": ["specific function/UI/validation/edge-case to build"], '
+                    '"details": "clear engineering specification for this step"}]}'
                 )
                 final_rule = (
                     f"When you have enough context set done=true and include roadmap with 1-{MAX_STEPS} ordered steps "
                     "(group tightly coupled edits to the same file into 1 step for speed, usually 1-5 steps total). "
-                    "Each step must list exact relative path(s) (new files allowed)."
+                    "Set scope='surgical' for tiny fixes, 'feature' for new capabilities/UI/logic, 'create' for new files, "
+                    "and list concrete requirements so the implementation is complete and rich (never a stub)."
                 )
             else:
                 final_spec = '"answer": "final markdown answer for the user"'
@@ -1010,7 +1113,29 @@ class ProjectAgent:
             details = item.get("details") or item.get("description") or ""
             if isinstance(details, list):
                 details = "\n".join(f"- {d}" for d in details)
-            steps.append(RoadmapStep(title=str(item.get("title") or "Step").strip(), files=clean_files, details=str(details)))
+            raw_scope = str(item.get("scope") or "").strip().lower()
+            if raw_scope not in {"surgical", "feature", "create"}:
+                raw_scope = "create" if clean_files and all(
+                    (p := self._resolve(rel)) is not None and not p.exists() for rel in clean_files
+                ) else "feature"
+            reqs = item.get("requirements") or []
+            if isinstance(reqs, str):
+                reqs = [reqs]
+            refs = item.get("references") or []
+            if isinstance(refs, str):
+                refs = [refs]
+            clean_refs = [
+                r for raw_r in refs
+                if (r := self._find_file(str(raw_r))) and r not in clean_files
+            ]
+            steps.append(RoadmapStep(
+                title=str(item.get("title") or "Step").strip(),
+                files=clean_files,
+                details=str(details),
+                scope=raw_scope,
+                requirements=[str(r).strip() for r in reqs if str(r).strip()],
+                references=clean_refs,
+            ))
         if not steps:
             return None
         return Roadmap(
@@ -1054,9 +1179,12 @@ class ProjectAgent:
                 f"## Notes\n{chr(10).join(self.notes) or '(none)'}\n\n"
                 f"## Read excerpts\n{self._context_text()}\n\n"
                 "Write the implementation roadmap. Reply with ONE JSON object only:\n"
-                '{"title": "short title", "summary": "2-4 sentences", "steps": [{"title": "small concrete step", '
-                '"files": ["relative/path"], "details": "exactly what to change"}]}\n'
-                f"Use 1-{MAX_STEPS} small ordered steps, exact relative paths, and the user's language for text."
+                '{"title": "short title", "summary": "2-4 sentences", "steps": [{"title": "concrete step", '
+                '"scope": "feature|surgical|create", "files": ["relative/path"], '
+                '"references": ["helper_or_style.py"], '
+                '"requirements": ["specific logic, UI, validation, or edge case"], '
+                '"details": "clear engineering spec for this step"}]}\n'
+                f"Use 1-{MAX_STEPS} ordered steps, exact relative paths, and the user's language for text."
             )
             draft_text = self.complete(prompt, self.explore_tokens, "Drafting roadmap")
             roadmap = self._roadmap_from(task, _parse_json_object(draft_text)) or self._parse_markdown_roadmap(task, draft_text)
@@ -1201,6 +1329,44 @@ class ProjectAgent:
             failed_steps=tuple(failed),
         )
 
+    def _discover_references(self, targets: list[str], step: RoadmapStep) -> str:
+        """Collect compact read-only excerpts/signatures from imported or referenced local files."""
+        refs = list(dict.fromkeys(r for r in step.references if r not in targets))
+        import_re = re.compile(r"^\s*(?:from|import)\s+([\w.]+)", re.MULTILINE)
+        js_imp_re = re.compile(r"""(?:import\s+.*?\s+from\s+|require\s*\()\s*['"](\.{1,2}/[^'"]+)['"]""")
+        for rel in targets:
+            lines = self._load(rel)
+            if not lines:
+                continue
+            head = "\n".join(lines[:80])
+            for mod in import_re.findall(head):
+                cand = mod.replace(".", "/") + ".py"
+                found = self._find_file(cand) or self._find_file(mod.replace(".", "/") + "/__init__.py")
+                if found and found not in targets and found not in refs:
+                    refs.append(found)
+            parent = Path(rel).parent
+            for rel_imp in js_imp_re.findall(head):
+                joined = (parent / rel_imp).as_posix()
+                for ext in ("", ".ts", ".tsx", ".js", ".jsx", ".css"):
+                    if found := self._find_file(joined + ext):
+                        if found not in targets and found not in refs:
+                            refs.append(found)
+                        break
+        sections: list[str] = []
+        used = 0
+        budget = min(4_500, self.context_chars // 5)
+        for rel in refs[:4]:
+            lines = self._load(rel)
+            if not lines:
+                continue
+            excerpt = "\n".join(lines[:80])
+            block = f"### {rel} (read-only reference, lines 1-{min(80, len(lines))} of {len(lines)})\n```\n{excerpt}\n```"
+            if used + len(block) > budget:
+                break
+            sections.append(block)
+            used += len(block)
+        return "\n\n".join(sections)
+
     def _implement_step(self, roadmap: Roadmap, index: int, step: RoadmapStep, done: list[str]) -> tuple[int, list[str], str]:
         targets = list(dict.fromkeys(step.files))
         if not targets:
@@ -1219,27 +1385,47 @@ class ProjectAgent:
                     span_desc = ", ".join(f"{s}-{e}" for s, e in spans[:5])
                     self.emit("read", f"`{rel}` lines {span_desc} of {len(lines)} (step {index} chunks)")
         file_views = "\n\n".join(self._file_view(rel, per_file_budget, step=step) for rel in targets)
+        ref_views = self._discover_references(targets, step)
         steps_text = "\n".join(
             f"{n}. {s.title} [{', '.join(s.files)}]{'  ← CURRENT' if n == index else ('  (done)' if s.title in done else '')}"
             for n, s in enumerate(roadmap.steps, start=1)
         )
+        reqs_block = ""
+        if step.requirements:
+            reqs_block = "\nRequirements to satisfy completely:\n" + "\n".join(f"- {r}" for r in step.requirements)
+        scope = step.scope or "feature"
+        quality_note = (
+            "- This is a targeted surgical fix: change only what is required cleanly and safely."
+            if scope == "surgical"
+            else "- Write FULL, production-grade, rich code (no 4-5 line stubs, no TODOs, no `pass`/`...` placeholders). "
+            "Include complete logic, clean structure/helpers, validation, edge-case handling, and project-consistent style/UX. "
+            "There is NO restriction on how many lines your REPLACE code may add — write as much code as the feature truly needs."
+        )
         prompt = (
             f"{self._system_preamble()}\n\n"
             f"## Approved roadmap: {roadmap.title}\nTask: {roadmap.task}\n{roadmap.summary}\n{steps_text}\n\n"
-            f"## CURRENT STEP {index}/{len(roadmap.steps)}: {step.title}\n{step.details}\n\n"
-            f"## Current file contents\n{file_views}\n\n"
-            "## Output format\n"
-            "Implement ONLY the current step using small SEARCH/REPLACE patches. For each change output:\n"
-            "relative/path/to/file.ext\n<<<<<<< SEARCH\nexact existing lines (copied verbatim, with indentation)\n"
-            "=======\nnew lines\n>>>>>>> REPLACE\n\n"
-            "Rules:\n- Keep every block small: the changed lines plus 1-3 unchanged context lines. Never paste a whole large file.\n"
-            "- SEARCH must match the current file exactly and uniquely. Blocks are applied top to bottom.\n"
-            "- To create a new file, use an empty SEARCH section and the full content in REPLACE.\n"
-            "- Keep existing style, imports and behaviour not covered by this step.\n"
+            f"## CURRENT STEP {index}/{len(roadmap.steps)} (scope: {scope}): {step.title}\n"
+            f"{step.details}{reqs_block}\n\n"
+            f"## Target file contents\n{file_views}\n\n"
+            + (f"## Read-only reference context (imports & project patterns)\n{ref_views}\n\n" if ref_views else "")
+            + "## Output format\n"
+            "Implement ONLY the current step using SEARCH/REPLACE blocks. For each change output:\n"
+            "relative/path/to/file.ext\n<<<<<<< SEARCH\nexact existing lines to replace (copied verbatim, concise anchor with 1-3 context lines)\n"
+            "=======\ncomplete rich replacement / new code\n>>>>>>> REPLACE\n\n"
+            "Rules:\n"
+            "- Keep `SEARCH` concise and exact (copy verbatim with matching indentation so it matches uniquely).\n"
+            f"{quality_note}\n"
+            "- For a brand-new file (or empty file), leave `SEARCH` empty and put the complete new file in `REPLACE`.\n"
+            "- Keep existing imports and unrelated behavior intact.\n"
             "- You may start with one line `SUMMARY: ...`. No other prose, no JSON."
         )
-        text = self.complete(prompt, self.patch_tokens, f"Writing patches for step {index}/{len(roadmap.steps)}")
+        step_tokens = self.patch_tokens if scope == "surgical" else max(self.patch_tokens, 6_144)
+        text = self.complete(prompt, step_tokens, f"Writing code for step {index}/{len(roadmap.steps)}")
         blocks = parse_patch_blocks(text, default_path=targets[0] if len(targets) == 1 else "")
+        if not blocks and len(targets) == 1:
+            t_path = self._resolve(targets[0])
+            if t_path is not None and not t_path.exists():
+                blocks = _extract_fenced_file_fallback(text, targets[0])
         if not blocks:
             raise AgentError("the model returned no SEARCH/REPLACE patches")
         summary = re.search(r"^SUMMARY:\s*(.+)$", text, flags=re.MULTILINE)
@@ -1277,7 +1463,10 @@ class ProjectAgent:
                     working[rel] = originals[rel] or ""
                 before = working[rel]
                 try:
-                    after, strategy = apply_patch_block(before, block.search, block.replace)
+                    if label == "Fix" and originals.get(rel) is None and not block.search.strip() and len(blocks_to_apply) == 1:
+                        after, strategy = block.replace, "create"
+                    else:
+                        after, strategy = apply_patch_block(before, block.search, block.replace)
                 except ValueError as exc:
                     failures.append((block, str(exc)))
                     self.emit("warn", f"{label} {number}/{len(blocks_to_apply)} → `{rel}` did not apply: {exc}")
@@ -1291,30 +1480,33 @@ class ProjectAgent:
 
         _apply(blocks, "Patch")
 
-        # One repair round for patches that did not match or produced invalid syntax.
-        syntax_errors = {rel: err for rel, content in working.items() if (err := validate_source(rel, content))}
-        if failures or syntax_errors:
+        # Quality & syntax gate: repair failed patches, syntax errors, or shallow stubs with full reasoning.
+        syntax_errors, quality_warnings = check_quality_issues(working, originals, step=step)
+        if failures or syntax_errors or quality_warnings:
             problems = [f"- `{b.path}`: {err}\n  SEARCH was:\n{b.search[:800]}" for b, err in failures]
             problems += [f"- {err}" for err in syntax_errors.values()]
-            self.emit("warn", f"Repairing {len(problems)} problem(s) in step {index}…")
+            problems += [f"- Quality check: {warn}" for warn in quality_warnings]
+            self.emit("warn", f"Upgrading / repairing {len(problems)} issue(s) in step {index}…")
             repair_views = "\n\n".join(
                 f"### {rel} (current working copy)\n```\n{content}\n```" if len(content) < per_file_budget
                 else self._file_view(rel, per_file_budget, step=step)
                 for rel, content in working.items()
             ) or file_views
             repair_prompt = (
-                f"{self._system_preamble()}\n\n## Step {index}: {step.title}\n{step.details}\n\n"
-                f"## Problems with your previous patches\n{chr(10).join(problems)}\n\n"
+                f"{self._system_preamble()}\n\n## Step {index}: {step.title}\n{step.details}{reqs_block}\n\n"
+                f"## Issues found in your previous patches\n{chr(10).join(problems)}\n\n"
                 f"## Current working copies (patches that applied are already included)\n{repair_views}\n\n"
-                "Output ONLY corrective SEARCH/REPLACE blocks (same format: path line, <<<<<<< SEARCH, =======, >>>>>>> REPLACE) "
-                "against the CURRENT working copies so the step is complete and the code is valid. No prose."
+                "Output ONLY corrective SEARCH/REPLACE blocks (path line, <<<<<<< SEARCH, =======, >>>>>>> REPLACE) "
+                "against the CURRENT working copies to fix all errors and produce complete, rich, production-grade code. No prose."
             )
             failures.clear()
-            repair_text = self.complete(repair_prompt, self.patch_tokens, f"Repairing step {index}", think=True)
+            repair_text = self.complete(repair_prompt, step_tokens, f"Upgrading step {index}", think=True)
             repair_blocks = parse_patch_blocks(repair_text, default_path=targets[0] if len(targets) == 1 else "")
             if repair_blocks:
                 _apply(repair_blocks, "Fix")
-            syntax_errors = {rel: err for rel, content in working.items() if (err := validate_source(rel, content))}
+            syntax_errors, quality_warnings = check_quality_issues(working, originals, step=step)
+            for qw in quality_warnings:
+                self.emit("warn", qw)
 
         if syntax_errors:
             raise AgentError("; ".join(syntax_errors.values()) + " — nothing was written for this step")
@@ -1339,6 +1531,27 @@ class ProjectAgent:
             raise AgentError(result.output.splitlines()[0] if result.output else "file write failed")
         txn_match = re.search(r"Transaction:\s*(\S+)", result.output)
         for rel in changed:
+            before_txt = originals.get(rel) or ""
+            after_txt = working[rel]
+            plus, minus = _diff_stats(before_txt, after_txt)
+            diff_text = "\n".join(
+                difflib.unified_diff(
+                    before_txt.splitlines(),
+                    after_txt.splitlines(),
+                    fromfile=rel if originals.get(rel) is not None else "/dev/null",
+                    tofile=rel,
+                    lineterm="",
+                    n=2,
+                )
+            )
+            self.emit("diff", json.dumps({
+                "path": rel,
+                "added": plus,
+                "removed": minus,
+                "diff": diff_text,
+                "step": index,
+                "total_steps": len(roadmap.steps),
+            }, ensure_ascii=False))
             self._invalidate(rel)
             if not any(rel == known for known, _ in self.files):
                 self.files.append((rel, len(working[rel])))

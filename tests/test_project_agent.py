@@ -552,6 +552,7 @@ def test_ollama_streaming_ndjson_pool_and_cancel(monkeypatch):
 
 
 def test_main_window_displays_orbit_instructions_on_main_screen():
+    import json
     from unittest.mock import Mock, patch
 
     from PySide6.QtWidgets import QApplication
@@ -568,15 +569,198 @@ def test_main_window_displays_orbit_instructions_on_main_screen():
         session = window.current_session()
         assert window._right_collapsed is True
         window.orbit.task_session = session
+        window.orbit.activity_posted.emit(session, "start", "Working on your project task (d:/riftshell)")
         window.orbit.activity_posted.emit(session, "read", "› `main.py` lines 1–80")
+        diff_payload = json.dumps(
+            {
+                "path": "main.py",
+                "added": 3,
+                "removed": 1,
+                "diff": "@@ -1,2 +1,4 @@\n-old_call()\n+new_helper()\n+validate_all()\n+emit_ready()",
+            }
+        )
+        window.orbit.activity_posted.emit(session, "diff", diff_payload)
+        window.orbit.activity_posted.emit(session, "done_run", "Roadmap implemented.")
         window.orbit.output_ready.emit(session, "Done updating main.py.")
         app.processEvents()
-        plain = session.console.toPlainText()
+
+        drawer = session.orbit_drawer
+        drawer_steps = drawer.activity_view.toPlainText()
+        drawer_diffs = drawer.diff_view.toPlainText()
+        plain_console = session.console.toPlainText()
+
         assert window._right_collapsed is True
-        assert "main.py lines 1–80" in plain
-        assert "Done updating main.py." in plain
+        assert not drawer.isHidden()
+        assert drawer.is_expanded
+        assert "main.py lines 1–80" in drawer_steps
+        assert "+new_helper()" in drawer_diffs
+        assert "-old_call()" in drawer_diffs
+        assert "+3 −1 · 1 file(s)" in drawer.stats_label.text()
+        assert drawer.phase_pill.text() == "DONE"
+        assert "Done updating main.py." in plain_console
     finally:
         window.orbit.stop_task()
         window.close()
         window.deleteLater()
+        app.processEvents()
+
+
+def test_check_quality_issues_catches_stubs_todos_and_short_features():
+    from ai.project_agent import check_quality_issues
+
+    step_feature = RoadmapStep(
+        title="Build reporter",
+        files=["reporter.py"],
+        details="Implement full report formatting and validation",
+        scope="feature",
+        requirements=["Validate input rows", "Render summary table"],
+    )
+    stub_src = "def make_report(rows):\n    pass\n"
+    syntax, warns = check_quality_issues({"reporter.py": stub_src}, {"reporter.py": None}, step_feature)
+    assert syntax == {}
+    assert any("stub/empty" in w for w in warns)
+    assert any("code line(s)" in w for w in warns)
+
+    todo_src = (
+        "def make_report(rows):\n"
+        "    # TODO: handle edge cases\n"
+        "    out = []\n"
+        "    for r in rows:\n"
+        "        out.append(str(r))\n"
+        "    return '\\n'.join(out)\n"
+    )
+    _, warns_todo = check_quality_issues({"reporter.py": todo_src}, {"reporter.py": None}, step_feature)
+    assert any("TODO" in w for w in warns_todo)
+
+    html_fenced = "<div>ok</div>\n```\n"
+    syntax_f, warns_fence = check_quality_issues({"view.html": html_fenced}, {"view.html": None}, step_feature)
+    assert syntax_f == {}
+    assert any("code fences" in w for w in warns_fence)
+
+    surgical_step = RoadmapStep(
+        title="Fix greeting",
+        files=["greet.py"],
+        details="Fix punctuation",
+        scope="surgical",
+    )
+    syntax_s, warns_s = check_quality_issues(
+        {"greet.py": "def hi():\n    return 'hello!'\n"},
+        {"greet.py": "def hi():\n    return 'hello'\n"},
+        surgical_step,
+    )
+    assert syntax_s == {} and warns_s == []
+
+
+def test_project_agent_quality_upgrade_references_and_diff_events(tmp_path):
+    root = _project(tmp_path)
+    weak_stub = (
+        "reporter.py\n"
+        "<<<<<<< SEARCH\n"
+        "=======\n"
+        "def make_report(values):\n"
+        "    pass\n"
+        ">>>>>>> REPLACE\n"
+    )
+    rich_impl = (
+        "reporter.py\n"
+        "<<<<<<< SEARCH\n"
+        "def make_report(values):\n"
+        "    pass\n"
+        "=======\n"
+        "from util import add\n\n\n"
+        "def compute_total(values: list[int]) -> int:\n"
+        "    total = 0\n"
+        "    for val in values:\n"
+        "        total = add(total, int(val))\n"
+        "    return total\n\n\n"
+        "def format_report(title: str, values: list[int]) -> str:\n"
+        "    if not title or not title.strip():\n"
+        "        raise ValueError('title is required')\n"
+        "    total = compute_total(values)\n"
+        "    return f'{title.strip()}: count={len(values)}, total={total}'\n"
+        ">>>>>>> REPLACE\n"
+    )
+    roadmap = Roadmap(
+        task="create a reporter module using util.add",
+        title="Create reporter module",
+        summary="Build complete reporter helpers backed by util.add.",
+        steps=[
+            RoadmapStep(
+                title="Create reporter module",
+                files=["reporter.py"],
+                details="Compute totals using util.add and format validated reports.",
+                scope="create",
+                requirements=["Validate title input", "Reuse util.add for totals", "Format count and total summary"],
+                references=["util.py"],
+            )
+        ],
+    )
+    roadmap.save(root)
+    planner = FakePlanner([weak_stub, rich_impl])
+    events: list[tuple[str, str]] = []
+    agent = ProjectAgent(planner, root=root, emit=lambda k, t: events.append((k, t)))
+    report = agent.implement(roadmap.json_path)
+
+    assert report.steps_done == 1
+    assert not report.failed_steps
+    written = (root / "reporter.py").read_text(encoding="utf-8")
+    assert "def format_report" in written
+    assert "    pass" not in written
+    assert len(planner.prompts) == 2
+    assert "util.py" in planner.prompts[0]
+    assert "quality" in planner.prompts[1].lower() or "stub" in planner.prompts[1].lower()
+
+    diff_events = [json.loads(payload) for kind, payload in events if kind == "diff"]
+    assert len(diff_events) == 1
+    assert diff_events[0]["path"] == "reporter.py"
+    assert diff_events[0]["added"] >= 10
+    assert "+def format_report" in diff_events[0]["diff"]
+
+
+def test_orbit_activity_drawer_diff_and_toggle():
+    from PySide6.QtWidgets import QApplication
+
+    from ui.terminal.orbit_drawer import OrbitActivityDrawer
+
+    app = QApplication.instance() or QApplication(["drawer-ui", "-platform", "offscreen"])
+    drawer = OrbitActivityDrawer()
+    try:
+        drawer.show()
+        drawer.reset_run("Patching app.py")
+        app.processEvents()
+        assert drawer.isVisible()
+        assert drawer.is_expanded
+        assert drawer.activity_tab_btn.isChecked()
+
+        drawer.add_event("read", "› `app.py` lines 1–40")
+        drawer.add_event(
+            "diff",
+            json.dumps(
+                {
+                    "path": "app.py",
+                    "added": 4,
+                    "removed": 2,
+                    "diff": "@@ -1,3 +1,5 @@\n-old1\n-old2\n+new1\n+new2\n+new3\n+new4",
+                }
+            ),
+        )
+        app.processEvents()
+        assert drawer.diff_tab_btn.isChecked()
+        assert "Diff (1)" in drawer.diff_tab_btn.text()
+        assert "+4 −2 · 1 file(s)" in drawer.stats_label.text()
+        assert "+new4" in drawer.diff_view.toPlainText()
+
+        drawer.toggle_expanded()
+        app.processEvents()
+        assert not drawer.is_expanded
+        assert "Expand" in drawer.toggle_btn.text()
+
+        drawer.select_tab("activity")
+        app.processEvents()
+        assert drawer.is_expanded
+        assert drawer.activity_tab_btn.isChecked()
+        assert "app.py lines 1–40" in drawer.activity_view.toPlainText()
+    finally:
+        drawer.close()
+        drawer.deleteLater()
         app.processEvents()

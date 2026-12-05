@@ -938,17 +938,40 @@ class MainWindow(QMainWindow):
         self.set_right_collapsed(not self._right_collapsed)
 
     def _show_orbit_stream_status(self, text: str):
-        if text:
-            self.status_label.setText(text)
+        if not text:
+            return
+        self.status_label.setText(text)
+        session = getattr(self.orbit, "task_session", None) or self.current_session()
+        if (
+            session is not None
+            and self.tabs.indexOf(session) >= 0
+            and hasattr(session, "orbit_drawer")
+            and not session.orbit_drawer.isHidden()
+        ):
+            session.orbit_drawer.set_stream_status(text)
 
     def _show_orbit_activity(self, session, kind: str, text: str):
-        """Render live Orbit reading/step/patch instructions directly on the main terminal screen."""
+        """Route live Orbit instructions and +/- code diffs into the main-screen collapsible drawer."""
         if self.tabs.indexOf(session) < 0:
             return
         if hasattr(session, "_settle_to_bottom"):
             session._settle_to_bottom()
         if hasattr(session, "console_stack") and hasattr(session, "console") and not session.is_busy:
             session.console_stack.setCurrentWidget(session.console)
+        drawer = getattr(session, "orbit_drawer", None)
+        if drawer is not None:
+            if kind == "start":
+                drawer.reset_run(text)
+            elif kind == "plan_ready":
+                drawer.finish_run("ROADMAP", text)
+                drawer.set_expanded(False)
+            elif kind == "done_run":
+                drawer.finish_run("DONE", text)
+            elif kind == "fail_run":
+                drawer.finish_run("STOPPED", text)
+            else:
+                drawer.add_event(kind, text)
+            return
         theme = session._theme()
         color = {
             "phase": theme.accent,

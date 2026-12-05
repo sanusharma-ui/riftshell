@@ -32,6 +32,7 @@ from core.shell import Shell
 from core.slash_commands import SLASH_ROUTER, SlashContext, slash_completion_names
 from ui.input_router import ORBIT_ALIASES, is_orbit_prefix, is_slash_prefix, route_input
 from ui.terminal.approval_bar import OrbitApprovalBar
+from ui.terminal.orbit_drawer import OrbitActivityDrawer
 from ui.terminal_output import TerminalOutput
 from ui.themes import build_stylesheet, get_theme
 from ui.widgets import HeroLogoWidget, HUDFrame, _mw_attr
@@ -294,6 +295,7 @@ class TerminalSession(QWidget):
         self.header.setVisible(False)
         self.console_stack.setVisible(False)
         self.bottom_dock_holder.setVisible(False)
+        self.orbit_drawer = OrbitActivityDrawer(self)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 10, 14, 10)
@@ -301,6 +303,7 @@ class TerminalSession(QWidget):
         layout.addWidget(self.hero_container, 1)
         layout.addWidget(self.header)
         layout.addWidget(self.console_stack, 1)
+        layout.addWidget(self.orbit_drawer)
         layout.addWidget(self.bottom_dock_holder)
 
         self.input.textChanged.connect(self._on_input_text_changed)
@@ -462,6 +465,8 @@ class TerminalSession(QWidget):
         self.legacy_completer.popup().setFont(font)
         self.console.setFont(font)
         self.input.setFont(font)
+        if hasattr(self, "orbit_drawer"):
+            self.orbit_drawer.apply_theme(self._theme(), font)
         self.name_label.setFont(QFont("Cascadia Code", 10, QFont.Bold))
         if self.native:
             self.native_console.setFont(font)

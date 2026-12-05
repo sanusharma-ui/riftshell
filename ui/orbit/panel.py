@@ -6,6 +6,7 @@ duplicate input bar.
 """
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -41,7 +42,7 @@ from ui.widgets import _mw_attr, _paint_hud_brackets, animate_dialog_flip_open
 
 _ACTIVITY_ICONS = {
     "phase": "◆", "read": "›", "search": "⌕", "think": "◈", "note": "•", "plan": "▦",
-    "step": "▶", "patch": "⚡", "write": "▪", "ok": "✓", "warn": "△", "error": "✕", "time": "◷",
+    "step": "▶", "patch": "⚡", "diff": "⚡", "write": "▪", "ok": "✓", "warn": "△", "error": "✕", "time": "◷",
 }
 
 
@@ -429,6 +430,7 @@ class OrbitPanel(QFrame):
             "implement": "Implementing the approved roadmap",
         }[kind]
         self._begin_activity(f"**{headline}** · `{root}`")
+        self.activity_posted.emit(session, "start", f"{headline} ({root})")
         self.status.setText(f"{headline}…")
         self._set_pending_approval(False)
         self._set_thinking(True)
@@ -464,13 +466,35 @@ class OrbitPanel(QFrame):
     def _on_agent_event(self, kind: str, text: str):
         if self.sender() is not self._agent_worker:
             return
+        session = self.task_session or self.session_provider()
         if kind == "stream":
             plain = text.replace("`", "")
             self.status.setText(plain[:180])
             self.footer_hint.setText(plain[:70])
             self.stream_status.emit(plain[:140])
+            if session is not None:
+                self.activity_posted.emit(session, "stream", plain[:140])
             return
         icon = _ACTIVITY_ICONS.get(kind, "·")
+        if kind == "diff":
+            try:
+                payload = json.loads(text)
+                rel = str(payload.get("path") or "file")
+                added = int(payload.get("added") or 0)
+                removed = int(payload.get("removed") or 0)
+                summary = f"Diff: {rel} (+{added} −{removed})"
+            except (TypeError, ValueError):
+                summary = "Diff updated"
+            line = f"{icon} {summary}"
+            self._activity_lines.append(line)
+            self.status.setText(line[:180])
+            self.footer_hint.setText(line[:70])
+            self.stream_status.emit(line[:140])
+            if session is not None:
+                self.activity_posted.emit(session, "diff", text)
+            if not self._activity_timer.isActive():
+                self._activity_timer.start(100)
+            return
         line = f"{icon} {text}"
         if kind in {"phase", "step"}:
             line = f"**{icon} {text}**"
@@ -480,9 +504,8 @@ class OrbitPanel(QFrame):
             self.status.setText(plain[:180])
             self.footer_hint.setText(plain[:70])
             self.stream_status.emit(plain[:140])
-        if session := (self.task_session or self.session_provider()):
-            if kind != "time":
-                self.activity_posted.emit(session, kind, f"{icon} {text}")
+        if session is not None and kind != "time":
+            self.activity_posted.emit(session, kind, f"{icon} {text}")
         if not self._activity_timer.isActive():
             self._activity_timer.start(100)
 
@@ -518,6 +541,12 @@ class OrbitPanel(QFrame):
         if self.sender() is not self._agent_worker:
             return
         self._end_activity()
+        if session := (self.task_session or self.session_provider()):
+            self.activity_posted.emit(
+                session,
+                "plan_ready",
+                f"Roadmap ready: {roadmap.title} ({len(roadmap.steps)} steps)",
+            )
         self.pending_roadmap = roadmap
         self._stream(
             "Orbit",
@@ -538,6 +567,8 @@ class OrbitPanel(QFrame):
         if self.sender() is not self._agent_worker:
             return
         self._end_activity()
+        if session := (self.task_session or self.session_provider()):
+            self.activity_posted.emit(session, "done_run", "Answer ready")
         if self.task:
             self.task.stop()
         self.stop_button.setEnabled(False)
@@ -550,6 +581,12 @@ class OrbitPanel(QFrame):
         if self.sender() is not self._agent_worker:
             return
         self._end_activity()
+        if session := (self.task_session or self.session_provider()):
+            self.activity_posted.emit(
+                session,
+                "done_run" if not report.failed_steps else "fail_run",
+                "Roadmap implemented." if not report.failed_steps else "Completed with warnings",
+            )
         if self.task:
             self.task.stop(status="completed" if not report.failed_steps else "failed")
         self.stop_button.setEnabled(False)
@@ -564,6 +601,12 @@ class OrbitPanel(QFrame):
         if self.sender() is not self._agent_worker:
             return
         self._end_activity()
+        if session := (self.task_session or self.session_provider()):
+            self.activity_posted.emit(
+                session,
+                "fail_run",
+                "Stopped." if error == "Stopped." else f"Stopped: {error[:80]}",
+            )
         if self.task:
             self.task.stop(status="failed" if error != "Stopped." else "stopped")
         self.stop_button.setEnabled(False)
@@ -944,6 +987,8 @@ class OrbitPanel(QFrame):
             self._agent_worker.stop()
             self._agent_worker = None
             self._end_activity()
+            if session := (self.task_session or self.session_provider()):
+                self.activity_posted.emit(session, "fail_run", "Stopped.")
             self._append("Orbit", "Stopped. Files already saved keep their backups; no further patches will be applied.")
         self.dismiss()
         if self.executing and self.task_session and self.task_session.is_busy:
