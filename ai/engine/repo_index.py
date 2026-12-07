@@ -45,6 +45,10 @@ _LANG_BY_SUFFIX: dict[str, str] = {
     ".cjs": "javascript",
     ".ts": "typescript",
     ".tsx": "typescript",
+    ".html": "html",
+    ".htm": "html",
+    ".css": "css",
+    ".scss": "css",
     ".go": "go",
     ".rs": "rust",
     ".java": "java",
@@ -56,6 +60,17 @@ _LANG_BY_SUFFIX: dict[str, str] = {
     ".hpp": "cpp",
     ".dart": "dart",
 }
+
+_HTML_LINK_RE = re.compile(
+    r"""<(?:script[^>]+src|link[^>]+href)\s*=\s*['"](?P<ref>[^'"#?]+)['"]""",
+    re.IGNORECASE,
+)
+_HTML_ID_RE = re.compile(
+    r"""<(?P<tag>[a-zA-Z][\w-]*)\b[^>]*\bid\s*=\s*['"](?P<id>[^'"]+)['"]""",
+    re.IGNORECASE,
+)
+_CSS_IMPORT_RE = re.compile(r"""@import\s+(?:url\(\s*)?['"](?P<ref>[^'"]+)['"]""", re.IGNORECASE)
+_CSS_SELECTOR_RE = re.compile(r"^(?P<sel>(?:[#.][A-Za-z_][\w-]*|:root)[^{};/@]*?)\s*\{")
 
 _JS_FUNC_RE = re.compile(
     r"^(?P<indent>[ \t]*)(?:export\s+)?(?:default\s+)?(?:async\s+)?"
@@ -302,6 +317,63 @@ def _parse_js_ts_file(rel: str, lines: list[str]) -> tuple[list[SymbolInfo], lis
     return symbols, imports
 
 
+def _parse_html_file(rel: str, lines: list[str]) -> tuple[list[SymbolInfo], list[str]]:
+    symbols: list[SymbolInfo] = []
+    imports: list[str] = []
+    seen_ids: set[str] = set()
+    for idx, line in enumerate(lines):
+        for match in _HTML_LINK_RE.finditer(line):
+            ref = match.group("ref").strip()
+            if ref and not ref.startswith(("http://", "https://", "//", "data:")):
+                imports.append(ref)
+        for match in _HTML_ID_RE.finditer(line):
+            elem_id = match.group("id").strip()
+            tag = match.group("tag").lower()
+            if elem_id and elem_id not in seen_ids:
+                seen_ids.add(elem_id)
+                symbols.append(
+                    SymbolInfo(
+                        name=f"#{elem_id}",
+                        qualified_name=f"#{elem_id}",
+                        kind="element",
+                        file=rel,
+                        start_line=idx + 1,
+                        end_line=idx + 1,
+                        signature=f"<{tag} id=\"{elem_id}\">",
+                    )
+                )
+    return symbols, imports
+
+
+def _parse_css_file(rel: str, lines: list[str]) -> tuple[list[SymbolInfo], list[str]]:
+    symbols: list[SymbolInfo] = []
+    imports: list[str] = []
+    seen_sels: set[str] = set()
+    for idx, line in enumerate(lines):
+        for match in _CSS_IMPORT_RE.finditer(line):
+            ref = match.group("ref").strip()
+            if ref and not ref.startswith(("http://", "https://", "//")):
+                imports.append(ref)
+        stripped = line.strip()
+        if m := _CSS_SELECTOR_RE.match(stripped):
+            sel = re.sub(r"\s+", " ", m.group("sel")).strip()[:100]
+            if sel and sel not in seen_sels:
+                seen_sels.add(sel)
+                end = _estimate_brace_end(lines, idx, max_scan=80)
+                symbols.append(
+                    SymbolInfo(
+                        name=sel,
+                        qualified_name=sel,
+                        kind="style",
+                        file=rel,
+                        start_line=idx + 1,
+                        end_line=end,
+                        signature=sel,
+                    )
+                )
+    return symbols, imports
+
+
 def _parse_generic_file(rel: str, lines: list[str]) -> tuple[list[SymbolInfo], list[str]]:
     symbols: list[SymbolInfo] = []
     for idx, line in enumerate(lines):
@@ -411,6 +483,10 @@ class RepoIndex:
                 syms, raw_imps = _parse_python_file(rel, text)
             elif lang in {"javascript", "typescript"}:
                 syms, raw_imps = _parse_js_ts_file(rel, lines)
+            elif lang == "html":
+                syms, raw_imps = _parse_html_file(rel, lines)
+            elif lang == "css":
+                syms, raw_imps = _parse_css_file(rel, lines)
             else:
                 syms, raw_imps = _parse_generic_file(rel, lines)
             self.files[rel] = FileIndex(
@@ -451,6 +527,10 @@ class RepoIndex:
             syms, raw_imps = _parse_python_file(norm, text)
         elif lang in {"javascript", "typescript"}:
             syms, raw_imps = _parse_js_ts_file(norm, lines)
+        elif lang == "html":
+            syms, raw_imps = _parse_html_file(norm, lines)
+        elif lang == "css":
+            syms, raw_imps = _parse_css_file(norm, lines)
         else:
             syms, raw_imps = _parse_generic_file(norm, lines)
         self.files[norm] = FileIndex(
@@ -505,6 +585,27 @@ class RepoIndex:
                 cand = norm + suffix
                 if cand in known:
                     return cand
+        if language in {"html", "css"}:
+            cleaned_spec = spec.strip().split("?", 1)[0].split("#", 1)[0]
+            if not cleaned_spec:
+                return None
+            candidates_raw = (
+                [cleaned_spec.lstrip("/")]
+                if cleaned_spec.startswith("/")
+                else [(Path(source_rel).parent / cleaned_spec).as_posix(), cleaned_spec.lstrip("./")]
+            )
+            for raw_cand in candidates_raw:
+                parts = []
+                for part in raw_cand.split("/"):
+                    if part in {"", "."}:
+                        continue
+                    if part == ".." and parts:
+                        parts.pop()
+                    elif part != "..":
+                        parts.append(part)
+                norm = "/".join(parts)
+                if norm in known:
+                    return norm
         return None
 
     def _build_import_graph(self) -> None:
@@ -701,6 +802,21 @@ class RepoIndex:
                     seen.add(caller)
                     ordered_refs.append((caller, f"imports {target}"))
 
+        # Web sibling coupling: if editing HTML/CSS/JS, also surface sibling HTML/CSS/entry files in the same folder
+        web_langs = {"html", "css", "javascript", "typescript"}
+        for target in target_files:
+            t_info = self.files.get(target)
+            t_lang = t_info.language if t_info else _LANG_BY_SUFFIX.get(Path(target).suffix.lower(), "")
+            if t_lang not in web_langs:
+                continue
+            parent = Path(target).parent.as_posix()
+            for rel, finfo in self.files.items():
+                if rel in seen:
+                    continue
+                if finfo.language in web_langs and Path(rel).parent.as_posix() == parent:
+                    seen.add(rel)
+                    ordered_refs.append((rel, f"sibling web file in {parent or '.'}"))
+
         sections: list[str] = []
         used = 0
         for rel, relation in ordered_refs[:8]:
@@ -708,10 +824,19 @@ class RepoIndex:
             if not finfo:
                 continue
             lines_out = [f"### {rel} ({relation}, {finfo.line_count} lines)"]
-            if finfo.symbols:
+            # For compact HTML/CSS files, include full source so exact DOM IDs, tags, links & CSS classes are visible
+            if finfo.language in {"html", "css"} and finfo.size_bytes <= 4_500:
+                target_path = self.resolve(rel)
+                if target_path and target_path.is_file():
+                    try:
+                        full_text = target_path.read_text(encoding="utf-8", errors="replace").strip()
+                        lines_out.append(f"```{finfo.language}\n{full_text}\n```")
+                    except OSError:
+                        pass
+            elif finfo.symbols:
                 for sym in finfo.symbols[:35]:
                     doc = f"  # {sym.docstring}" if sym.docstring else ""
-                    prefix = f"  " if sym.kind == "method" else ""
+                    prefix = "  " if sym.kind == "method" else ""
                     lines_out.append(f"{prefix}{sym.signature} [{sym.line_span}]{doc}")
                 if len(finfo.symbols) > 35:
                     lines_out.append(f"  … (+{len(finfo.symbols) - 35} more symbols)")

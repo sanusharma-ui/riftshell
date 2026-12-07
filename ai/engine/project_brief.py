@@ -21,7 +21,8 @@ from ai.engine.repo_index import RepoIndex
 
 _ENTRY_CANDIDATES = (
     "main.py", "app.py", "manage.py", "run.py", "server.py", "__main__.py", "cli.py",
-    "src/main.py", "src/app.py", "index.js", "src/index.js", "src/main.ts", "src/index.ts",
+    "src/main.py", "src/app.py", "index.html", "src/index.html", "public/index.html",
+    "index.js", "src/index.js", "src/main.ts", "src/index.ts",
     "src/main.tsx", "src/App.tsx", "src/App.jsx", "main.go", "src/main.rs", "Program.cs",
 )
 

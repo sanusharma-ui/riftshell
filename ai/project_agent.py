@@ -35,17 +35,18 @@ from time import perf_counter
 
 from ai.actions import FileWrite
 from ai.code_writer import FileSnapshot, apply_file_writes
+from ai.engine.diff_review import review_working_changes
 from ai.engine.model_profile import ModelProfile, resolve_model_profile
 from ai.engine.project_brief import ProjectBrief, load_or_build_project_brief
 from ai.engine.repo_index import RepoIndex
+from ai.engine.verifier import VerificationResult, verify_changes
 from ai.modes import OutputBudgetError
-from ai.workspace_reader import BINARY_SUFFIXES, IGNORED_DIRECTORIES
+from ai.workspace_reader import BINARY_SUFFIXES
 from ai.workspace_tools import _is_sensitive_file
 
 Emit = Callable[[str, str], None]
 
 CHUNK_LINES = 160
-MAX_TREE_FILES = 1500
 MAX_TREE_LINES = 220
 OUTLINE_CHARS = 8_000
 MAX_EXPLORE_ROUNDS = 4
@@ -53,18 +54,25 @@ MAX_READS_PER_ROUND = 8
 MAX_STEPS = 20
 MAX_FILE_BYTES = 1_500_000
 
-_AGENT_IGNORED_DIRS = set(IGNORED_DIRECTORIES) | {".riftshell", ".mypy_cache", ".ruff_cache", ".tox", ".next", "target", "out", "coverage", ".gradle"}
-
 ENTRY_CANDIDATES = (
     "main.py", "app.py", "manage.py", "run.py", "server.py", "__main__.py", "cli.py",
-    "src/main.py", "src/app.py", "index.js", "src/index.js", "src/main.ts", "src/index.ts",
+    "src/main.py", "src/app.py", "index.html", "src/index.html", "public/index.html",
+    "index.js", "src/index.js", "src/main.ts", "src/index.ts",
     "src/main.tsx", "src/App.tsx", "src/App.jsx", "main.go", "src/main.rs", "Program.cs",
 )
 MANIFEST_CANDIDATES = ("pyproject.toml", "package.json", "requirements.txt", "Cargo.toml", "go.mod")
 
-# ---------------------------------------------------------------------------
-# Routing (local, instant)
-# ---------------------------------------------------------------------------
+_PLACEHOLDER_PATH_RE = re.compile(
+    r"^(?:relative/path(?:/|$)|path/to/|your/path/|example/path/)",
+    re.IGNORECASE,
+)
+
+
+def _is_placeholder_path(cleaned: str) -> bool:
+    norm = cleaned.lstrip("./")
+    return bool(_PLACEHOLDER_PATH_RE.match(norm)) or norm.lower() in {
+        "relative/path", "relative/path.py", "relative/path/to/file.ext", "file.ext",
+    }
 
 _FILE_RE = re.compile(
     r"(?<![\w@])[\w./\\-]*\w\.(?:py|pyw|js|jsx|mjs|cjs|ts|tsx|md|json|toml|ya?ml|html?|css|scss|java|kt|go|rs|c|cc|cpp|h|hpp|cs|rb|php|sh|ps1|sql|txt|ini|cfg|vue|svelte|dart|swift)\b",
@@ -223,6 +231,8 @@ class AgentReport:
     files_changed: tuple[str, ...] = ()
     transactions: tuple[str, ...] = ()
     failed_steps: tuple[str, ...] = ()
+    verified: bool = True
+    verification_summary: str = ""
 
 
 class AgentError(RuntimeError):
@@ -571,6 +581,8 @@ class ProjectAgent:
         emit: Emit | None = None,
         cancelled: Callable[[], bool] | None = None,
         allow_outside_workspace: bool = False,
+        verify_after_write: bool = True,
+        max_verify_fixes: int = 2,
     ) -> None:
         self.planner = planner
         self.root = Path(root).resolve(strict=False)
@@ -578,6 +590,8 @@ class ProjectAgent:
         self._emit = emit or (lambda kind, text: None)
         self._cancelled = cancelled or (lambda: False)
         self.allow_outside_workspace = allow_outside_workspace
+        self.verify_after_write = verify_after_write
+        self.max_verify_fixes = max(0, int(max_verify_fixes))
         self.profile: ModelProfile = resolve_model_profile(planner)
         self.primary_provider = self.profile.provider
         self.context_chars = self.profile.context_chars
@@ -619,7 +633,7 @@ class ProjectAgent:
 
     def _resolve(self, raw: str) -> Path | None:
         cleaned = (raw or "").strip().strip("`'\"").replace("\\", "/")
-        if not cleaned:
+        if not cleaned or _is_placeholder_path(cleaned):
             return None
         target = Path(cleaned)
         if not target.is_absolute():
@@ -933,6 +947,17 @@ class ProjectAgent:
         self._mentioned_paths = set(mentioned_rels)
         if entry and entry not in mentioned_rels:
             self.read_chunk(entry, 1, entry_end)
+            # If the entry point is HTML (e.g. src/index.html), also prefetch its linked CSS/JS & sibling web files
+            if Path(entry).suffix.lower() in {".html", ".htm"}:
+                web_related = list(dict.fromkeys(self.repo_index.imports_of(entry)))
+                parent = Path(entry).parent.as_posix()
+                for rel, size in self.files:
+                    if rel != entry and rel not in web_related and size <= 12_000:
+                        if Path(rel).parent.as_posix() == parent and Path(rel).suffix.lower() in {".css", ".scss", ".js", ".ts"}:
+                            web_related.append(rel)
+                for wrel in web_related[:5]:
+                    if wrel not in mentioned_rels:
+                        self.read_chunk(wrel, 1, entry_end)
         for rel in mentioned_rels:
             lines = self._load(rel) or []
             total = len(lines)
@@ -1015,7 +1040,8 @@ class ProjectAgent:
                 )
                 final_rule = (
                     f"When you have enough context set done=true and include roadmap with 1-{MAX_STEPS} ordered steps "
-                    "(group tightly coupled edits to the same file into 1 step for speed, usually 1-5 steps total). "
+                    "(group tightly coupled edits — especially HTML + CSS + JS for UI tasks, or a module + its callers — "
+                    "into the SAME step so all files stay wired together; usually 1-4 steps total). "
                     "Set scope='surgical' for tiny fixes, 'feature' for new capabilities/UI/logic, 'create' for new files, "
                     "and list concrete engineering requirements so the implementation is complete and rich (never a stub)."
                 )
@@ -1297,37 +1323,49 @@ class ProjectAgent:
         transactions: list[str] = []
         failed: list[str] = []
         done_titles: list[str] = []
+        verify_summaries: list[str] = []
+        all_verified = True
         started = perf_counter()
         for index, step in enumerate(roadmap.steps, start=1):
             self._check_cancel()
             left_after = total_steps - index
             self.emit("step", f"Step {index}/{total_steps}: {step.title} ({left_after} step(s) left after this)")
             try:
-                applied, files, txn = self._implement_step(roadmap, index, step, done_titles)
+                applied, files, step_txns, ver = self._implement_step(roadmap, index, step, done_titles)
             except AgentCancelled:
                 raise
             except AgentError as exc:
                 failed.append(f"Step {index} ({step.title}): {exc}")
                 self.emit("error", f"Step {index}/{total_steps} failed: {exc}")
+                all_verified = False
                 continue
             patches_applied += applied
             for rel in files:
                 if rel not in changed_files:
                     changed_files.append(rel)
-            if txn:
-                transactions.append(txn)
+            for txn in step_txns:
+                if txn and txn not in transactions:
+                    transactions.append(txn)
+            if ver is not None:
+                if ver.summary:
+                    verify_summaries.append(f"Step {index}: {ver.summary}")
+                if not ver.passed:
+                    all_verified = False
             done_titles.append(step.title)
             pct = int((index / max(1, total_steps)) * 100)
             self.emit("ok", f"Step {index}/{total_steps} done ({pct}%) · {applied} patch(es) · {left_after} step(s) left")
 
         elapsed = perf_counter() - started
+        ver_summary_text = " | ".join(verify_summaries)
         lines = [
-            f"### {'✅' if not failed else '⚠️'} Roadmap implemented: {roadmap.title}",
+            f"### {'✅' if (not failed and all_verified) else '⚠️'} Roadmap implemented: {roadmap.title}",
             "",
             f"- Steps completed: **{len(done_titles)}/{total_steps}**",
             f"- Patches applied: **{patches_applied}**",
             f"- Time: {elapsed:.1f}s ({self.llm_calls} model call(s), {self.llm_seconds:.1f}s waiting on the model)",
         ]
+        if ver_summary_text:
+            lines.append(f"- Verification: **{ver_summary_text}**")
         if changed_files:
             lines.append("- Files changed: " + ", ".join(f"`{f}`" for f in changed_files))
         if transactions:
@@ -1342,6 +1380,8 @@ class ProjectAgent:
             files_changed=tuple(changed_files),
             transactions=tuple(transactions),
             failed_steps=tuple(failed),
+            verified=all_verified and not failed,
+            verification_summary=ver_summary_text,
         )
 
     def _discover_references(self, targets: list[str], step: RoadmapStep) -> str:
@@ -1353,7 +1393,186 @@ class ProjectAgent:
             max_chars=self.dependency_chars,
         )
 
-    def _implement_step(self, roadmap: Roadmap, index: int, step: RoadmapStep, done: list[str]) -> tuple[int, list[str], str]:
+    def _fulfill_midstep_context(self, text: str) -> str:
+        """If the model asked for unseen symbols/files mid-implementation, fetch and format them."""
+        payload = _parse_json_object(text)
+        if not payload:
+            return ""
+        sym_reqs = payload.get("need_read_symbol") or []
+        file_reqs = payload.get("need_read") or []
+        search_reqs = payload.get("need_search") or []
+        if not (sym_reqs or file_reqs or search_reqs):
+            return ""
+        sections: list[str] = []
+        for item in list(sym_reqs)[:6]:
+            if isinstance(item, dict) and item.get("symbol"):
+                body, info = self.repo_index.read_symbol(str(item["symbol"]), rel_path=str(item.get("path") or ""))
+                if info is not None:
+                    self.emit("read", f"Mid-step symbol `{info.qualified_name}` in `{info.file}`")
+                sections.append(body)
+            elif isinstance(item, str) and item.strip():
+                body, info = self.repo_index.read_symbol(item.strip())
+                if info is not None:
+                    self.emit("read", f"Mid-step symbol `{info.qualified_name}` in `{info.file}`")
+                sections.append(body)
+        for item in list(file_reqs)[:6]:
+            if isinstance(item, dict) and item.get("path"):
+                body, rel, start, end, _ = self.repo_index.read_file_lines(
+                    str(item["path"]), int(item.get("start") or 1), int(item.get("end") or 160)
+                )
+                if rel:
+                    self.emit("read", f"Mid-step `{rel}` lines {start}–{end}")
+                sections.append(body)
+            elif isinstance(item, str) and item.strip():
+                body, rel, start, end, _ = self.repo_index.read_file_lines(item.strip(), 1, 160)
+                if rel:
+                    self.emit("read", f"Mid-step `{rel}` lines {start}–{end}")
+                sections.append(body)
+        for item in list(search_reqs)[:3]:
+            if isinstance(item, dict) and item.get("pattern"):
+                hits = self.search(str(item["pattern"]), str(item.get("glob") or "*"))
+                sections.append(f"### Search `{item['pattern']}`\n{hits[:2000]}")
+        return "\n\n".join(s for s in sections if s)
+
+    def _verify_and_fix_step(
+        self,
+        *,
+        roadmap: Roadmap,
+        index: int,
+        step: RoadmapStep,
+        changed: list[str],
+        per_file_budget: int,
+        step_tokens: int,
+    ) -> tuple[int, list[str], VerificationResult]:
+        """Run targeted verification on ``changed`` files and auto-fix failures up to ``max_verify_fixes`` times."""
+        extra_applied = 0
+        extra_txns: list[str] = []
+        ver = verify_changes(
+            self.root,
+            changed,
+            self.repo_index,
+            self.brief,
+            cancelled=self._cancelled,
+        )
+        if ver.passed:
+            if ver.checks:
+                self.emit("ok", f"Verified step {index}: {ver.summary}")
+            return extra_applied, extra_txns, ver
+
+        self.emit("warn", f"Verification failed after step {index}: {ver.summary}")
+        reqs_block = (
+            "\nRequirements to satisfy completely:\n" + "\n".join(f"- {r}" for r in step.requirements)
+            if step.requirements
+            else ""
+        )
+        for attempt in range(1, self.max_verify_fixes + 1):
+            self._check_cancel()
+            current_views = "\n\n".join(self._file_view(rel, per_file_budget, step=step) for rel in changed)
+            fix_prompt = (
+                f"{self._system_preamble()}\n\n"
+                f"## Step {index}/{len(roadmap.steps)}: {step.title}\n{step.details}{reqs_block}\n\n"
+                f"## Real verification failure (attempt {attempt}/{self.max_verify_fixes})\n"
+                f"{ver.failure_details}\n\n"
+                f"## Current on-disk files\n{current_views}\n\n"
+                "Analyze the exact error/traceback above and output ONLY corrective SEARCH/REPLACE blocks "
+                "(path line, <<<<<<< SEARCH, =======, >>>>>>> REPLACE) to fix the root cause completely. No prose."
+            )
+            fix_text = self.complete(
+                fix_prompt,
+                step_tokens,
+                f"Fixing verification failure (attempt {attempt}/{self.max_verify_fixes})",
+                think=True,
+            )
+            fix_blocks = parse_patch_blocks(fix_text, default_path=changed[0] if len(changed) == 1 else "")
+            if not fix_blocks:
+                self.emit("warn", f"Verification fix attempt {attempt} returned no patches.")
+                break
+
+            fix_originals: dict[str, str | None] = {}
+            fix_working: dict[str, str] = {}
+            fix_snapshots: dict[str, FileSnapshot] = {}
+            round_applied = 0
+            for number, block in enumerate(fix_blocks, start=1):
+                self._check_cancel()
+                rel = self._find_file(block.path) or block.path.lstrip("./")
+                target = self._resolve(rel)
+                if not rel or target is None:
+                    continue
+                if rel not in fix_working:
+                    if target.exists():
+                        raw_bytes = target.read_bytes()
+                        fix_originals[rel] = raw_bytes.decode("utf-8", errors="replace")
+                        fix_snapshots[rel] = FileSnapshot(str(target), True, hashlib.sha256(raw_bytes).hexdigest())
+                    else:
+                        fix_originals[rel] = None
+                        fix_snapshots[rel] = FileSnapshot(str(target), False)
+                    fix_working[rel] = fix_originals[rel] or ""
+                before = fix_working[rel]
+                try:
+                    after, strategy = apply_patch_block(before, block.search, block.replace)
+                except ValueError as exc:
+                    self.emit("warn", f"VerifyFix {number}/{len(fix_blocks)} → `{rel}` skipped: {exc}")
+                    continue
+                fix_working[rel] = after
+                round_applied += 1
+                extra_applied += 1
+                plus, minus = _diff_stats(before, after)
+                self.emit("patch", f"VerifyFix {number}/{len(fix_blocks)} → `{rel}` (+{plus} −{minus})")
+
+            syntax_errs, _ = check_quality_issues(fix_working, fix_originals, step=None)
+            if syntax_errs or round_applied == 0:
+                if syntax_errs:
+                    self.emit("warn", "Verification fix introduced syntax error; skipping write.")
+                continue
+
+            fix_changed = [
+                rel for rel, content in fix_working.items()
+                if content != (fix_originals.get(rel) or "") or fix_originals.get(rel) is None
+            ]
+            if not fix_changed:
+                break
+            writes = [FileWrite(path=str(self._resolve(rel)), content=fix_working[rel]) for rel in fix_changed]
+            result = apply_file_writes(
+                writes,
+                self.root,
+                self.allow_outside_workspace,
+                self.root,
+                [fix_snapshots[rel] for rel in fix_changed],
+            )
+            if not result.success:
+                self.emit("warn", f"Verification fix write failed: {result.output.splitlines()[0]}")
+                break
+            txn_match = re.search(r"Transaction:\s*(\S+)", result.output)
+            if txn_match:
+                extra_txns.append(txn_match.group(1))
+            for rel in fix_changed:
+                if rel not in changed:
+                    changed.append(rel)
+                self._invalidate(rel)
+                self.repo_index.invalidate(rel)
+            self.emit("write", f"Applied verification fix to " + ", ".join(f"`{r}`" for r in fix_changed))
+
+            ver = verify_changes(
+                self.root,
+                changed,
+                self.repo_index,
+                self.brief,
+                cancelled=self._cancelled,
+            )
+            if ver.passed:
+                self.emit("ok", f"Verification passed after fix attempt {attempt}: {ver.summary}")
+                return extra_applied, extra_txns, ver
+            self.emit("warn", f"Verification still failing after attempt {attempt}: {ver.summary}")
+
+        return extra_applied, extra_txns, ver
+
+    def _implement_step(
+        self,
+        roadmap: Roadmap,
+        index: int,
+        step: RoadmapStep,
+        done: list[str],
+    ) -> tuple[int, list[str], list[str], VerificationResult | None]:
         targets = list(dict.fromkeys(step.files))
         if not targets:
             targets = list(dict.fromkeys(c.path for c in self.chunks))[:4]
@@ -1388,6 +1607,14 @@ class ProjectAgent:
             "There is NO restriction on how many lines your REPLACE code may add — write as much code as the feature truly needs."
         )
         brief_block = self.brief.to_prompt_block() if self.brief is not None else ""
+        example_path = targets[0] if targets else "src/app.py"
+        multi_file_rule = (
+            f"- MULTI-FILE STEP: You MUST update ALL coupled target files ({', '.join(f'`{t}`' for t in targets)}) "
+            "in this response by emitting separate SEARCH/REPLACE blocks with each exact file path on the line above `<<<<<<< SEARCH`.\n"
+            "- Ensure cross-file wiring matches 100%: HTML `<link>`/`<script>` paths, DOM `id`/class names, CSS selectors, and JS/Python imports must all align.\n"
+            if len(targets) >= 2
+            else "- Ensure any imports, DOM IDs, CSS classes, or function signatures match the rest of the project.\n"
+        )
         prompt = (
             f"{self._system_preamble()}\n\n"
             + (f"## Project brief\n{brief_block}\n\n" if brief_block else "")
@@ -1397,24 +1624,49 @@ class ProjectAgent:
             f"## Target file contents\n{file_views}\n\n"
             + (f"## Read-only dependency contracts (imports, callers & project APIs)\n{ref_views}\n\n" if ref_views else "")
             + "## Output format\n"
-            "Implement ONLY the current step using SEARCH/REPLACE blocks. For each change output:\n"
-            "relative/path/to/file.ext\n<<<<<<< SEARCH\nexact existing lines to replace (copied verbatim, concise anchor with 1-3 context lines)\n"
+            "Implement ONLY the current step using SEARCH/REPLACE blocks. For each file/change output:\n"
+            f"{example_path}\n<<<<<<< SEARCH\nexact existing lines to replace (copied verbatim, concise anchor with 1-3 context lines)\n"
             "=======\ncomplete rich replacement / new code\n>>>>>>> REPLACE\n\n"
             "Rules:\n"
+            "- ALWAYS put the exact real workspace file path from Target file contents above each `<<<<<<< SEARCH` (NEVER use placeholder paths).\n"
+            f"{multi_file_rule}"
             "- Keep `SEARCH` concise and exact (copy verbatim with matching indentation so it matches uniquely).\n"
             f"{quality_note}\n"
             "- For a brand-new file (or empty file), leave `SEARCH` empty and put the complete new file in `REPLACE`.\n"
             "- Keep existing imports and unrelated behavior intact.\n"
-            "- You may start with one line `SUMMARY: ...`. No other prose, no JSON."
+            "- If you MUST inspect an unseen symbol or file before writing accurate code (do NOT guess APIs), reply ONLY with JSON: "
+            '{"need_read_symbol": [{"symbol": "ClassName.method", "path": "optional.py"}], "need_read": [{"path": "file.py", "start": 1, "end": 160}], "need_search": [{"pattern": "text"}]}.\n'
+            "- Otherwise output SEARCH/REPLACE blocks directly (you may start with one line `SUMMARY: ...`). No other prose."
         )
         step_tokens = self.patch_tokens if scope == "surgical" else max(self.patch_tokens, 6_144)
-        text = self.complete(
-            prompt,
-            step_tokens,
-            f"Writing code for step {index}/{len(roadmap.steps)}",
-            think=self.profile.should_think(scope),
-        )
-        blocks = parse_patch_blocks(text, default_path=targets[0] if len(targets) == 1 else "")
+        extra_context_blocks: list[str] = []
+        blocks: list[PatchBlock] = []
+        text = ""
+        for ctx_round in range(3):
+            active_prompt = prompt
+            if extra_context_blocks:
+                active_prompt = (
+                    prompt
+                    + "\n\n## Additional requested context\n"
+                    + "\n\n".join(extra_context_blocks)
+                    + "\n\nNow output ONLY the SEARCH/REPLACE blocks to implement the step cleanly."
+                )
+            text = self.complete(
+                active_prompt,
+                step_tokens,
+                f"Writing code for step {index}/{len(roadmap.steps)}"
+                + (f" (with extra context #{ctx_round})" if ctx_round else ""),
+                think=self.profile.should_think(scope),
+            )
+            blocks = parse_patch_blocks(text, default_path=targets[0] if len(targets) == 1 else "")
+            if blocks:
+                break
+            if ctx_round < 2:
+                extra_ctx = self._fulfill_midstep_context(text)
+                if extra_ctx:
+                    extra_context_blocks.append(extra_ctx)
+                    continue
+            break
         if not blocks and len(targets) == 1:
             t_path = self._resolve(targets[0])
             if t_path is not None and not t_path.exists():
@@ -1473,8 +1725,12 @@ class ProjectAgent:
 
         _apply(blocks, "Patch")
 
-        # Quality & syntax gate: repair failed patches, syntax errors, or shallow stubs with full reasoning.
+        # Quality, contract & syntax gate: repair failed patches, syntax errors, broken imports, or stubs with full reasoning.
         syntax_errors, quality_warnings = check_quality_issues(working, originals, step=step)
+        if not syntax_errors:
+            quality_warnings.extend(
+                review_working_changes(working, originals, self.repo_index, expected_targets=targets)
+            )
         if failures or syntax_errors or quality_warnings:
             problems = [f"- `{b.path}`: {err}\n  SEARCH was:\n{b.search[:800]}" for b, err in failures]
             problems += [f"- {err}" for err in syntax_errors.values()]
@@ -1484,13 +1740,20 @@ class ProjectAgent:
                 f"### {rel} (current working copy)\n```\n{content}\n```" if len(content) < per_file_budget
                 else self._file_view(rel, per_file_budget, step=step)
                 for rel, content in working.items()
-            ) or file_views
+            )
+            # Also include any targeted files that were NOT yet touched so the repair pass can edit them!
+            untouched_views = "\n\n".join(
+                self._file_view(rel, per_file_budget, step=step)
+                for rel in targets
+                if rel not in working
+            )
+            combined_repair_views = "\n\n".join(v for v in (repair_views, untouched_views) if v) or file_views
             repair_prompt = (
                 f"{self._system_preamble()}\n\n## Step {index}: {step.title}\n{step.details}{reqs_block}\n\n"
                 f"## Issues found in your previous patches\n{chr(10).join(problems)}\n\n"
-                f"## Current working copies (patches that applied are already included)\n{repair_views}\n\n"
-                "Output ONLY corrective SEARCH/REPLACE blocks (path line, <<<<<<< SEARCH, =======, >>>>>>> REPLACE) "
-                "against the CURRENT working copies to fix all errors and produce complete, rich, production-grade code. No prose."
+                f"## Current working copies (patches that applied are already included)\n{combined_repair_views}\n\n"
+                "Output ONLY corrective SEARCH/REPLACE blocks (exact workspace file path line, <<<<<<< SEARCH, =======, >>>>>>> REPLACE) "
+                "against the CURRENT working copies to fix all errors and complete every targeted file. No prose."
             )
             failures.clear()
             repair_text = self.complete(repair_prompt, step_tokens, f"Upgrading step {index}", think=True)
@@ -1498,6 +1761,10 @@ class ProjectAgent:
             if repair_blocks:
                 _apply(repair_blocks, "Fix")
             syntax_errors, quality_warnings = check_quality_issues(working, originals, step=step)
+            if not syntax_errors:
+                quality_warnings.extend(
+                    review_working_changes(working, originals, self.repo_index, expected_targets=targets)
+                )
             for qw in quality_warnings:
                 self.emit("warn", qw)
 
@@ -1507,7 +1774,7 @@ class ProjectAgent:
         if not changed:
             if failures:
                 raise AgentError(f"{len(failures)} patch(es) could not be applied; no change written")
-            return 0, [], ""
+            return 0, [], [], None
         if failures:
             self.emit("warn", f"{len(failures)} patch(es) in step {index} were skipped")
 
@@ -1550,4 +1817,17 @@ class ProjectAgent:
             if not any(rel == known for known, _ in self.files):
                 self.files.append((rel, len(working[rel])))
         self.emit("write", f"Saved {len(changed)} file(s): " + ", ".join(f"`{r}`" for r in changed) + " (backup created)")
-        return applied, changed, txn_match.group(1) if txn_match else ""
+        step_txns = [txn_match.group(1)] if txn_match else []
+        ver_result: VerificationResult | None = None
+        if self.verify_after_write:
+            extra_applied, extra_txns, ver_result = self._verify_and_fix_step(
+                roadmap=roadmap,
+                index=index,
+                step=step,
+                changed=changed,
+                per_file_budget=per_file_budget,
+                step_tokens=step_tokens,
+            )
+            applied += extra_applied
+            step_txns.extend(extra_txns)
+        return applied, changed, step_txns, ver_result
