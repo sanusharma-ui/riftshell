@@ -19,6 +19,10 @@ from ai.modes import CONTEXT_256K, OutputBudgetError, estimated_tokens
 from ai.providers.base import ProviderTurnResult, ToolCall, ToolSpec
 
 _REASONING_TAGS_RE = re.compile(r"<(?:think|thought)>.*?</(?:think|thought)>", re.DOTALL | re.IGNORECASE)
+_NATIVE_TOOL_MODEL_RE = re.compile(
+    r"(?:^|/)(?:qwen2\.5|qwen3|qwq|llama3\.[123]|mistral|ministral|command-r|granite3|gpt-oss)",
+    re.IGNORECASE,
+)
 _STDLIB_URLOPEN = urllib.request.urlopen
 
 _CTX_BUCKETS = (4096, 8192, 12288, 16384, 32768, 65536, 131072, CONTEXT_256K)
@@ -358,7 +362,7 @@ def call_ollama(
         return body
 
     def _run_generate(use_format_json: bool, *, include_num_ctx: bool = True, include_think: bool = True) -> dict[str, Any]:
-        if tools and not conversation and tool_key not in _TOOLS_UNSUPPORTED:
+        if tools and not conversation and tool_key not in _TOOLS_UNSUPPORTED and _NATIVE_TOOL_MODEL_RE.search(model):
             chat_body = _build_chat_tools_body(include_num_ctx=include_num_ctx, include_think=include_think)
             try:
                 return _stream_generate(chat_body, target_url=chat_endpoint) if use_fast_pool else _post_json(chat_body, target_url=chat_endpoint)

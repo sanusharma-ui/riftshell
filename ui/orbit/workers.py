@@ -97,6 +97,7 @@ class ProjectAgentWorker(QThread):
         from ai.project_agent import AgentCancelled, ProjectAgent
 
         started = perf_counter()
+        is_hybrid = self.kind in {"hybrid", "hybrid_build"}
         agent = ProjectAgent(
             self.planner,
             root=self.root,
@@ -104,13 +105,14 @@ class ProjectAgentWorker(QThread):
             emit=self.event.emit,
             cancelled=lambda: self.stopped,
             allow_outside_workspace=self.allow_outside_workspace,
+            hybrid=is_hybrid,
         )
         try:
             if self.kind == "implement":
                 self.report_ready.emit(agent.implement(self.roadmap_path))
-            elif self.kind == "build":
+            elif self.kind in {"build", "hybrid_build"}:
                 self.report_ready.emit(agent.build(self.task_text))
-            elif self.kind == "change":
+            elif self.kind in {"change", "hybrid"}:
                 self.roadmap_ready.emit(agent.build_roadmap(self.task_text))
             else:
                 self.answer_ready.emit(agent.answer(self.task_text))

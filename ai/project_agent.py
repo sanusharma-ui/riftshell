@@ -35,7 +35,10 @@ from time import perf_counter
 
 from ai.actions import FileWrite
 from ai.code_writer import FileSnapshot, apply_file_writes
+from ai.engine.diagnostics import run_diagnostic_check
 from ai.engine.diff_review import review_working_changes
+from ai.engine.git_context import capture_git_context
+from ai.engine.hybrid_router import is_hybrid_env_enabled, select_phase_providers
 from ai.engine.model_profile import ModelProfile, resolve_model_profile
 from ai.engine.project_brief import ProjectBrief, load_or_build_project_brief
 from ai.engine.repo_index import RepoIndex
@@ -126,11 +129,15 @@ _DIRECT_FIRST_WORDS = {
 
 
 def classify_task(text: str) -> str | None:
-    """Return ``"build"``, ``"change"``, ``"analyze"`` or ``None`` (keep the normal fast planner path)."""
+    """Return ``"hybrid_build"``, ``"hybrid"``, ``"build"``, ``"change"``, ``"analyze"`` or ``None``."""
     raw = (text or "").strip()
     if not raw:
         return None
     lowered = raw.lower()
+    if lowered.startswith(("/hybrid-build ", "hybrid-build: ")):
+        return "hybrid_build"
+    if lowered.startswith(("/hybrid ", "hybrid: ")):
+        return "hybrid"
     if lowered.startswith(("/build ", "build: ")):
         return "build"
     if lowered.startswith(("/code ", "/plan ", "plan: ")):
@@ -161,7 +168,7 @@ def classify_task(text: str) -> str | None:
 
 def strip_task_prefix(text: str) -> str:
     raw = (text or "").strip()
-    for prefix in ("/build ", "build: ", "/code ", "/plan ", "plan: ", "/ask "):
+    for prefix in ("/hybrid-build ", "hybrid-build: ", "/hybrid ", "hybrid: ", "/build ", "build: ", "/code ", "/plan ", "plan: ", "/ask "):
         if raw.lower().startswith(prefix):
             return raw[len(prefix):].strip()
     return raw
@@ -193,6 +200,7 @@ class Roadmap:
     created_at: str = ""
     json_path: str = ""
     md_path: str = ""
+    hybrid: bool = False
 
     def to_markdown(self) -> str:
         lines = [f"# Roadmap: {self.title}", "", f"**Task:** {self.task}", "", self.summary.strip(), "", "## Steps"]
@@ -598,6 +606,7 @@ class ProjectAgent:
         allow_outside_workspace: bool = False,
         verify_after_write: bool = True,
         max_verify_fixes: int = 2,
+        hybrid: bool = False,
     ) -> None:
         self.planner = planner
         self.root = Path(root).resolve(strict=False)
@@ -607,6 +616,7 @@ class ProjectAgent:
         self.allow_outside_workspace = allow_outside_workspace
         self.verify_after_write = verify_after_write
         self.max_verify_fixes = max(0, int(max_verify_fixes))
+        self.hybrid = bool(hybrid or is_hybrid_env_enabled())
         self.profile: ModelProfile = resolve_model_profile(planner)
         self.primary_provider = self.profile.provider
         self.context_chars = self.profile.context_chars
@@ -698,19 +708,30 @@ class ProjectAgent:
         self._raw.pop(rel, None)
 
     # ------------------------------------------------------------- llm calls
-    def complete(self, prompt: str, max_tokens: int, label: str, *, think: bool = False) -> str:
-        """Plain-text completion with provider failover (Gemini/Groq/Ollama)."""
+    def complete(
+        self,
+        prompt: str,
+        max_tokens: int,
+        label: str,
+        *,
+        think: bool = False,
+        phase: str = "explore",
+    ) -> str:
+        """Plain-text completion with provider failover and optional Cloud-Architect/Local-Builder hybrid routing."""
         self._check_cancel()
         planner = self.planner
         runtime = planner.provider_runtime
         try:
-            providers = planner._provider_sequence()
+            providers = select_phase_providers(
+                planner,
+                phase=phase,
+                hybrid=self.hybrid,
+                sticky_provider=self.provider_used,
+            )
         except ValueError as exc:
             raise AgentError(str(exc)) from exc
         if not providers:
             raise AgentError("No AI provider is configured. Open Settings (Ctrl+,) and add Groq, Gemini or Ollama.")
-        if self.provider_used in providers:
-            providers = [self.provider_used, *[p for p in providers if p != self.provider_used]]
         errors: list[str] = []
         try:
             supports_think = "think" in inspect.signature(planner._call_provider_turn).parameters
@@ -805,6 +826,13 @@ class ProjectAgent:
             f"{m.file}:{m.start_line}-{m.end_line} | {m.signature}" + (f"  # {m.docstring}" if m.docstring else "")
             for m in matches
         )
+
+    def diagnose(self, check: str, target: str = "") -> str:
+        """Run a safe, whitelisted diagnostic (`tests`, `lint`, `git_diff`, `git_status`)."""
+        self._check_cancel()
+        desc = f"`{check}`" + (f" ({target})" if target else "")
+        self.emit("search", f"Diagnose {desc}")
+        return run_diagnostic_check(self.root, self.repo_index, check, target=target)
 
     def read_chunk(self, rel: str, start: int = 1, end: int | None = None, *, quiet: bool = False) -> bool:
         self._check_cancel()
@@ -1107,6 +1135,7 @@ class ProjectAgent:
         decision: dict = {}
         outline = self.outline()
         brief_block = self.brief.to_prompt_block() if self.brief is not None else ""
+        git_block = capture_git_context(self.root)
         memory_block = self._session_memory_block()
         rubric_block = (
             build_craftsmanship_rubric(
@@ -1145,6 +1174,7 @@ class ProjectAgent:
                 f"## User task ({'code change' if kind == 'change' else 'analysis / question'})\n{task}\n\n"
                 f"## Project root\n{self.root}\n\n"
                 + (f"## Project brief\n{brief_block}\n\n" if brief_block else "")
+                + (f"## Live Git state\n{git_block}\n\n" if git_block else "")
                 + (f"## Session memory & recent changes\n{memory_block}\n\n" if memory_block else "")
                 + (f"## Quality standards\n{rubric_block}\n\n" if rubric_block else "")
                 + f"## File tree\n{self._tree_text()}\n\n"
@@ -1158,8 +1188,10 @@ class ProjectAgent:
                 '"read_symbol": [{"symbol": "ClassName.method_or_func", "path": "optional/file.py"}], '
                 '"find_symbol": [{"query": "symbol_name"}], '
                 '"search": [{"pattern": "regex or text", "glob": "*.py"}], '
+                '"diagnose": [{"check": "tests|lint|git_diff|git_status", "target": "optional/file"}], '
                 f'"done": false, {final_spec}}}\n'
-                f"Rules: request at most {MAX_READS_PER_ROUND} reads/read_symbol calls (max 400 lines each) and 3 searches per round; "
+                f"Rules: request at most {MAX_READS_PER_ROUND} reads/read_symbol calls (max 400 lines each), 3 searches, and 2 diagnose checks per round; "
+                "use `diagnose` with check='tests' or 'git_diff' when debugging test failures or uncommitted edits; "
                 "prefer `read_symbol` when you want a complete class/function body instead of guessing line ranges; "
                 "do not re-read excerpts you already have; use the repo map line ranges to target exact code. "
                 "If the already-read excerpts already have enough information to answer/plan accurately, set done=true immediately on round 1. "
@@ -1167,12 +1199,16 @@ class ProjectAgent:
                 + ("This is the LAST exploration round: you MUST set done=true now. " if last_round else "")
                 + "Answer/summary text must use the same language as the user's task (Hinglish is fine)."
             )
+            # In Hybrid Mode on small projects (or on the final round), route directly to the Cloud Architect ("plan")
+            is_architect_turn = last_round or kind == "analyze" or (self.hybrid and len(self.files) <= 10)
+            round_phase = "plan" if is_architect_turn else "explore"
             use_think = self.profile.should_think("plan" if last_round else "explore")
             text = self.complete(
                 prompt,
                 max_tokens=self.patch_tokens if kind == "analyze" else self.explore_tokens,
                 label=f"Exploring (round {round_index}/{total_rounds})",
                 think=use_think,
+                phase=round_phase,
             )
             decision = _parse_json_object(text) or {}
             if not decision:
@@ -1214,6 +1250,15 @@ class ProjectAgent:
                 if isinstance(item, dict) and item.get("pattern"):
                     result = self.search(str(item["pattern"]), str(item.get("glob") or "*"))
                     self.notes.append(f"- search `{item['pattern']}` results:\n{result[:2500]}")
+                    progressed = True
+            for item in list(decision.get("diagnose") or [])[:2]:
+                if isinstance(item, dict) and item.get("check"):
+                    diag_out = self.diagnose(str(item["check"]), str(item.get("target") or ""))
+                    self.notes.append(f"- diagnose `{item['check']}`:\n{diag_out[:3000]}")
+                    progressed = True
+                elif isinstance(item, str) and item.strip():
+                    diag_out = self.diagnose(item.strip())
+                    self.notes.append(f"- diagnose `{item.strip()}`:\n{diag_out[:3000]}")
                     progressed = True
             if not progressed:
                 return decision
@@ -1321,10 +1366,12 @@ class ProjectAgent:
                 self.explore_tokens,
                 "Drafting roadmap",
                 think=self.profile.should_think("plan"),
+                phase="plan",
             )
             roadmap = self._roadmap_from(task, _parse_json_object(draft_text)) or self._parse_markdown_roadmap(task, draft_text)
         if roadmap is None:
             raise AgentError("The model did not return a usable roadmap. Try rephrasing the task or naming the target files.")
+        roadmap.hybrid = self.hybrid
         roadmap.save(self.root)
         self.emit("plan", f"Roadmap saved → `{self._rel(Path(roadmap.md_path))}` ({len(roadmap.steps)} steps, {perf_counter() - started:.1f}s)")
         return roadmap
@@ -1361,7 +1408,7 @@ class ProjectAgent:
                 "Answer the user's question in clear Markdown, citing files and line numbers where useful. "
                 "Use the same language as the user (Hinglish is fine). Do not output JSON."
             )
-            answer = self.complete(prompt, self.patch_tokens, "Writing answer").strip()
+            answer = self.complete(prompt, self.patch_tokens, "Writing answer", phase="analyze").strip()
         return answer
 
     # ---------------------------------------------------------- implementation
@@ -1420,6 +1467,8 @@ class ProjectAgent:
 
     def implement(self, roadmap_path: str | Path) -> AgentReport:
         roadmap = Roadmap.load(roadmap_path)  # re-read the exact approved roadmap from disk
+        if roadmap.hybrid:
+            self.hybrid = True
         if not self.files:
             self.scan()
         for rel, spans in (roadmap.read_spans or {}).items():
@@ -1513,7 +1562,8 @@ class ProjectAgent:
         sym_reqs = payload.get("need_read_symbol") or []
         file_reqs = payload.get("need_read") or []
         search_reqs = payload.get("need_search") or []
-        if not (sym_reqs or file_reqs or search_reqs):
+        diag_reqs = payload.get("need_diagnose") or []
+        if not (sym_reqs or file_reqs or search_reqs or diag_reqs):
             return ""
         sections: list[str] = []
         for item in list(sym_reqs)[:6]:
@@ -1544,6 +1594,13 @@ class ProjectAgent:
             if isinstance(item, dict) and item.get("pattern"):
                 hits = self.search(str(item["pattern"]), str(item.get("glob") or "*"))
                 sections.append(f"### Search `{item['pattern']}`\n{hits[:2000]}")
+        for item in list(diag_reqs)[:2]:
+            if isinstance(item, dict) and item.get("check"):
+                out = self.diagnose(str(item["check"]), str(item.get("target") or ""))
+                sections.append(f"### Diagnostic `{item['check']}`\n{out[:2500]}")
+            elif isinstance(item, str) and item.strip():
+                out = self.diagnose(item.strip())
+                sections.append(f"### Diagnostic `{item.strip()}`\n{out[:2500]}")
         return "\n\n".join(s for s in sections if s)
 
     def _verify_and_fix_step(
@@ -1594,6 +1651,7 @@ class ProjectAgent:
                 step_tokens,
                 f"Fixing verification failure (attempt {attempt}/{self.max_verify_fixes})",
                 think=True,
+                phase="repair",
             )
             fix_blocks = parse_patch_blocks(fix_text, default_path=changed[0] if len(changed) == 1 else "")
             if not fix_blocks:
@@ -1775,6 +1833,7 @@ class ProjectAgent:
                 f"Writing code for step {index}/{len(roadmap.steps)}"
                 + (f" (with extra context #{ctx_round})" if ctx_round else ""),
                 think=self.profile.should_think(scope),
+                phase=scope,
             )
             blocks = parse_patch_blocks(text, default_path=targets[0] if len(targets) == 1 else "")
             if blocks:
@@ -1874,7 +1933,13 @@ class ProjectAgent:
                 "against the CURRENT working copies to fix all errors and complete every targeted file. No prose."
             )
             failures.clear()
-            repair_text = self.complete(repair_prompt, step_tokens, f"Upgrading step {index}", think=True)
+            repair_text = self.complete(
+                repair_prompt,
+                step_tokens,
+                f"Upgrading step {index}",
+                think=True,
+                phase="repair",
+            )
             repair_blocks = parse_patch_blocks(repair_text, default_path=targets[0] if len(targets) == 1 else "")
             if repair_blocks:
                 _apply(repair_blocks, "Fix")

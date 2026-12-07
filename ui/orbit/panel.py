@@ -366,7 +366,7 @@ class OrbitPanel(QFrame):
                 self.approve() if decision == "approve" else self.reject_pending()
                 return True
             followup_kind = classify_task(prompt)
-            if followup_kind in {"change", "build"}:
+            if followup_kind in {"change", "build", "hybrid", "hybrid_build"}:
                 from ai.project_agent import ProjectAgent
 
                 prev_roadmap = self.pending_roadmap
@@ -378,6 +378,10 @@ class OrbitPanel(QFrame):
                 refined_task = ProjectAgent.format_refinement_task(
                     prev_roadmap, strip_task_prefix(prompt)
                 )
+                if getattr(prev_roadmap, "hybrid", False) and followup_kind == "change":
+                    followup_kind = "hybrid"
+                elif getattr(prev_roadmap, "hybrid", False) and followup_kind == "build":
+                    followup_kind = "hybrid_build"
                 self._start_project_agent(session, planner, refined_task, followup_kind)
                 return True
 
@@ -439,7 +443,7 @@ class OrbitPanel(QFrame):
         self._agent_root = root
         self.task_session = session
         self.task_cwd = session.shell.ctx.cwd
-        if kind in {"change", "build", "analyze"}:
+        if kind in {"change", "build", "hybrid", "hybrid_build", "analyze"}:
             memory = getattr(planner, "memory", None)
             if memory is not None:
                 try:
@@ -449,6 +453,8 @@ class OrbitPanel(QFrame):
         headline = {
             "change": "Working on your project task",
             "build": "Building & verifying your project task",
+            "hybrid": "Architecting roadmap (Hybrid Cloud + Local)",
+            "hybrid_build": "Building & verifying (Hybrid Cloud Architect + Local Builder)",
             "analyze": "Reading your project",
             "implement": "Implementing the approved roadmap",
         }[kind]
