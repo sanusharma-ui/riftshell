@@ -7,6 +7,7 @@ automatically fix mistakes before finishing a step.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -116,6 +117,35 @@ def _run_subprocess(
         return 127, f"Could not execute {' '.join(argv)}: {exc}", perf_counter() - started
 
 
+def validate_css_structure(path: str, content: str) -> str:
+    """Verify balanced `{` / `}` braces in CSS/SCSS (ignoring comments and strings)."""
+    cleaned = re.sub(r"/\*.*?\*/", "", content, flags=re.DOTALL)
+    cleaned = re.sub(r"""(?:'[^'\\]*(?:\\.[^'\\]*)*'|"[^"\\]*(?:\\.[^"\\]*)*")""", '""', cleaned)
+    depth = 0
+    for lineno, line in enumerate(cleaned.splitlines(), start=1):
+        for ch in line:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth < 0:
+                    return f"CSS syntax error in {path} line {lineno}: unexpected closing `}}`"
+    if depth != 0:
+        return f"CSS syntax error in {path}: {depth} unclosed `{{` block(s)"
+    return ""
+
+
+def validate_html_structure(path: str, content: str) -> str:
+    """Verify balanced critical `<script>` and `<style>` blocks in HTML."""
+    cleaned = re.sub(r"<!--.*?-->", "", content, flags=re.DOTALL)
+    for tag in ("script", "style"):
+        opens = len(re.findall(rf"<{tag}\b(?![^>]*/>)[^>]*>", cleaned, flags=re.IGNORECASE))
+        closes = len(re.findall(rf"</{tag}\s*>", cleaned, flags=re.IGNORECASE))
+        if opens != closes:
+            return f"HTML structure error in {path}: mismatched `<{tag}>` ({opens} open vs {closes} closing tags)"
+    return ""
+
+
 def verify_changes(
     root: Path,
     changed_files: list[str],
@@ -134,8 +164,12 @@ def verify_changes(
     checks: list[CheckOutcome] = []
     py_files = [rel for rel in changed_files if Path(rel).suffix.lower() in {".py", ".pyw"}]
     json_files = [rel for rel in changed_files if Path(rel).suffix.lower() == ".json"]
+    css_files = [rel for rel in changed_files if Path(rel).suffix.lower() in {".css", ".scss"}]
+    html_files = [rel for rel in changed_files if Path(rel).suffix.lower() in {".html", ".htm"}]
+    js_files = [rel for rel in changed_files if Path(rel).suffix.lower() in {".js", ".mjs", ".cjs"}]
+    ts_files = [rel for rel in changed_files if Path(rel).suffix.lower() in {".ts", ".tsx"}]
 
-    # 1. Exact local syntax validation for Python & JSON
+    # 1. Exact local syntax validation for Python, JSON, CSS & HTML
     syntax_errs: list[str] = []
     t0 = perf_counter()
     for rel in py_files:
@@ -152,11 +186,21 @@ def verify_changes(
                 json.loads(target.read_text(encoding="utf-8", errors="replace"))
             except ValueError as exc:
                 syntax_errs.append(f"{rel}: Invalid JSON: {exc}")
-    if py_files or json_files:
+    for rel in css_files:
+        target = root / rel
+        if target.is_file():
+            if err := validate_css_structure(rel, target.read_text(encoding="utf-8", errors="replace")):
+                syntax_errs.append(err)
+    for rel in html_files:
+        target = root / rel
+        if target.is_file():
+            if err := validate_html_structure(rel, target.read_text(encoding="utf-8", errors="replace")):
+                syntax_errs.append(err)
+    if py_files or json_files or css_files or html_files:
         checks.append(
             CheckOutcome(
                 name="syntax",
-                command="compile/json",
+                command="compile/json/web",
                 passed=not syntax_errs,
                 output="\n".join(syntax_errs) or "OK",
                 elapsed_seconds=perf_counter() - t0,
@@ -164,6 +208,49 @@ def verify_changes(
         )
         if syntax_errs:
             return _finalize(checks)
+
+    if cancelled and cancelled():
+        return _finalize(checks)
+
+    # 1b. Fast JavaScript syntax check via `node --check` when Node.js is installed
+    if js_files:
+        node_bin = shutil.which("node")
+        if node_bin:
+            js_errs: list[str] = []
+            t_js = perf_counter()
+            for rel in js_files:
+                target = root / rel
+                if not target.is_file():
+                    continue
+                rc, out, _ = _run_subprocess([node_bin, "--check", str(target)], cwd=root, timeout=min(10, timeout))
+                if rc != 0:
+                    js_errs.append(f"{rel}:\n{out}")
+            checks.append(
+                CheckOutcome(
+                    name="node-check",
+                    command=f"node --check {' '.join(js_files)}",
+                    passed=not js_errs,
+                    output="\n\n".join(js_errs) or "OK",
+                    elapsed_seconds=perf_counter() - t_js,
+                )
+            )
+
+    # 1c. TypeScript type/syntax check via `tsc --noEmit` when tsconfig.json & tsc exist
+    if run_lint and ts_files and (root / "tsconfig.json").is_file():
+        tsc_bin = shutil.which("tsc")
+        if tsc_bin:
+            rc, out, elapsed = _run_subprocess(
+                [tsc_bin, "--noEmit", "--pretty", "false"], cwd=root, timeout=timeout
+            )
+            checks.append(
+                CheckOutcome(
+                    name="tsc",
+                    command="tsc --noEmit",
+                    passed=(rc == 0),
+                    output=out or "OK",
+                    elapsed_seconds=elapsed,
+                )
+            )
 
     if cancelled and cancelled():
         return _finalize(checks)

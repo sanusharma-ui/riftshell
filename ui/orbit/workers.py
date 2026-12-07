@@ -108,6 +108,8 @@ class ProjectAgentWorker(QThread):
         try:
             if self.kind == "implement":
                 self.report_ready.emit(agent.implement(self.roadmap_path))
+            elif self.kind == "build":
+                self.report_ready.emit(agent.build(self.task_text))
             elif self.kind == "change":
                 self.roadmap_ready.emit(agent.build_roadmap(self.task_text))
             else:

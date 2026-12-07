@@ -365,6 +365,21 @@ class OrbitPanel(QFrame):
                 self._append("You", prompt)
                 self.approve() if decision == "approve" else self.reject_pending()
                 return True
+            followup_kind = classify_task(prompt)
+            if followup_kind in {"change", "build"}:
+                from ai.project_agent import ProjectAgent
+
+                prev_roadmap = self.pending_roadmap
+                self.pending_roadmap = None
+                self.approve_button.setText("✓  Approve & run")
+                self._set_pending_approval(False)
+                self._append("You", prompt)
+                planner = self._ensure_planner(session)
+                refined_task = ProjectAgent.format_refinement_task(
+                    prev_roadmap, strip_task_prefix(prompt)
+                )
+                self._start_project_agent(session, planner, refined_task, followup_kind)
+                return True
 
         if self.pending_action:
             decision = pending_action_reply(prompt)
@@ -424,8 +439,16 @@ class OrbitPanel(QFrame):
         self._agent_root = root
         self.task_session = session
         self.task_cwd = session.shell.ctx.cwd
+        if kind in {"change", "build", "analyze"}:
+            memory = getattr(planner, "memory", None)
+            if memory is not None:
+                try:
+                    memory.add("user", task[:1500], cwd=root)
+                except Exception:
+                    pass
         headline = {
             "change": "Working on your project task",
+            "build": "Building & verifying your project task",
             "analyze": "Reading your project",
             "implement": "Implementing the approved roadmap",
         }[kind]
@@ -551,8 +574,8 @@ class OrbitPanel(QFrame):
         self._stream(
             "Orbit",
             f"{roadmap.to_markdown()}\n---\nSaved: `{roadmap.md_path}`\n\n"
-            "Approve to implement this roadmap step by step with small patches (backups are automatic), "
-            "or Dismiss to cancel. You can also edit the saved roadmap file before approving.",
+            "Approve to implement this roadmap step by step (backups are automatic), reply with feedback to "
+            "revise the roadmap, or Dismiss to cancel. Tip: prefix `/build ` to build & verify in one pass.",
         )
         self.status.setText("Review the roadmap, then approve to implement it.")
         self.stream_status.emit(self.status.text())

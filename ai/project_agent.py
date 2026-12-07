@@ -39,7 +39,13 @@ from ai.engine.diff_review import review_working_changes
 from ai.engine.model_profile import ModelProfile, resolve_model_profile
 from ai.engine.project_brief import ProjectBrief, load_or_build_project_brief
 from ai.engine.repo_index import RepoIndex
-from ai.engine.verifier import VerificationResult, verify_changes
+from ai.engine.rubrics import build_craftsmanship_rubric
+from ai.engine.verifier import (
+    VerificationResult,
+    validate_css_structure,
+    validate_html_structure,
+    verify_changes,
+)
 from ai.modes import OutputBudgetError
 from ai.workspace_reader import BINARY_SUFFIXES
 from ai.workspace_tools import _is_sensitive_file
@@ -120,12 +126,14 @@ _DIRECT_FIRST_WORDS = {
 
 
 def classify_task(text: str) -> str | None:
-    """Return ``"change"``, ``"analyze"`` or ``None`` (keep the normal fast planner path)."""
+    """Return ``"build"``, ``"change"``, ``"analyze"`` or ``None`` (keep the normal fast planner path)."""
     raw = (text or "").strip()
     if not raw:
         return None
     lowered = raw.lower()
-    if lowered.startswith("/code "):
+    if lowered.startswith(("/build ", "build: ")):
+        return "build"
+    if lowered.startswith(("/code ", "/plan ", "plan: ")):
         return "change"
     if lowered.startswith("/ask "):
         return "analyze"
@@ -153,7 +161,7 @@ def classify_task(text: str) -> str | None:
 
 def strip_task_prefix(text: str) -> str:
     raw = (text or "").strip()
-    for prefix in ("/code ", "/ask "):
+    for prefix in ("/build ", "build: ", "/code ", "/plan ", "plan: ", "/ask "):
         if raw.lower().startswith(prefix):
             return raw[len(prefix):].strip()
     return raw
@@ -466,13 +474,17 @@ def _diff_stats(before: str, after: str) -> tuple[int, int]:
 
 
 def validate_source(path: str, content: str) -> str:
-    """Cheap local syntax validation. Returns an error message or ``""``."""
+    """Cheap local syntax/structure validation. Returns an error message or ``""``."""
     suffix = Path(path).suffix.lower()
     try:
         if suffix in {".py", ".pyw"}:
             compile(content, path, "exec")
         elif suffix == ".json":
             json.loads(content)
+        elif suffix in {".css", ".scss"}:
+            return validate_css_structure(path, content)
+        elif suffix in {".html", ".htm"}:
+            return validate_html_structure(path, content)
     except SyntaxError as exc:
         return f"SyntaxError in {path} line {exc.lineno}: {exc.msg}"
     except ValueError as exc:
@@ -1005,6 +1017,14 @@ class ProjectAgent:
                     break
             if sym_prefetch >= 2:
                 break
+        # If this is a follow-up request without explicit filenames, inspect files modified in the last turn
+        if not mentioned_rels:
+            for recent_rel in self._recent_modified_files()[:3]:
+                if any(r == recent_rel for r, _ in self.files):
+                    lines = self._load(recent_rel) or []
+                    if lines:
+                        self.read_chunk(recent_rel, 1, min(len(lines), entry_end))
+
         # For tiny projects without explicit target files (or broad project questions), prefetch remaining small files.
         broad_project = bool(re.search(r"\b(?:project|repo|codebase|overview|architecture)\b", task, re.IGNORECASE))
         if (not mentioned_rels or broad_project) and len(self.files) <= 8 and sum(sz for _, sz in self.files) <= self.context_chars // 4:
@@ -1015,6 +1035,65 @@ class ProjectAgent:
                 lines = self._load(rel) or []
                 if lines:
                     self.read_chunk(rel, 1, min(len(lines), entry_end))
+
+    def _recent_context_file(self) -> Path:
+        return self.root / ".riftshell" / "recent_context.json"
+
+    def _recent_modified_files(self) -> list[str]:
+        p = self._recent_context_file()
+        if not p.is_file():
+            return []
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            files = data.get("files_changed") if isinstance(data, dict) else None
+            if isinstance(files, list):
+                return [str(f) for f in files if isinstance(f, str) and f]
+        except Exception:
+            pass
+        return []
+
+    def _save_recent_context(self, roadmap: Roadmap, changed_files: list[str]) -> None:
+        if not changed_files:
+            return
+        p = self._recent_context_file()
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "updated_at": datetime.now().isoformat(timespec="seconds"),
+                "last_task": roadmap.task[:400],
+                "last_title": roadmap.title[:160],
+                "last_summary": roadmap.summary[:500],
+                "files_changed": list(changed_files[:12]),
+            }
+            p.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _session_memory_block(self) -> str:
+        parts: list[str] = []
+        p = self._recent_context_file()
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("files_changed"):
+                    files_txt = ", ".join(f"`{f}`" for f in data["files_changed"][:8])
+                    title = data.get("last_title") or data.get("last_task") or "previous task"
+                    parts.append(f"Last completed edit in this workspace: **{title}** (touched: {files_txt})")
+            except Exception:
+                pass
+        memory = getattr(self.planner, "memory", None)
+        if memory is not None and callable(getattr(memory, "format_for_prompt", None)):
+            try:
+                mem_txt = memory.format_for_prompt(
+                    turns=4,
+                    token_budget=700,
+                    current_cwd=self.root,
+                )
+                if isinstance(mem_txt, str) and mem_txt.strip():
+                    parts.append("Recent conversation:\n" + mem_txt.strip()[:2200])
+            except Exception:
+                pass
+        return "\n\n".join(parts)
 
     def _system_preamble(self) -> str:
         return (
@@ -1028,6 +1107,16 @@ class ProjectAgent:
         decision: dict = {}
         outline = self.outline()
         brief_block = self.brief.to_prompt_block() if self.brief is not None else ""
+        memory_block = self._session_memory_block()
+        rubric_block = (
+            build_craftsmanship_rubric(
+                task,
+                target_files=list(self._mentioned_paths),
+                project_languages=self.brief.languages if self.brief else (),
+            )
+            if kind == "change"
+            else ""
+        )
         total_rounds = self.max_explore_rounds
         for round_index in range(1, total_rounds + 1):
             self._check_cancel()
@@ -1036,8 +1125,8 @@ class ProjectAgent:
                 final_spec = (
                     '"roadmap": {"title": "short title", "summary": "2-4 sentences: what and why", '
                     '"steps": [{"title": "concrete step", "scope": "feature|surgical|create", '
-                    '"files": ["relative/path.py"], '
-                    '"references": ["sibling_or_style_file.py"], '
+                    '"files": ["exact/project/file.ext"], '
+                    '"references": ["sibling_or_style_file.ext"], '
                     '"requirements": ["specific function/UI/validation/edge-case/contract to build"], '
                     '"details": "clear engineering specification (inputs, outputs, state, error handling)"}]}'
                 )
@@ -1056,6 +1145,8 @@ class ProjectAgent:
                 f"## User task ({'code change' if kind == 'change' else 'analysis / question'})\n{task}\n\n"
                 f"## Project root\n{self.root}\n\n"
                 + (f"## Project brief\n{brief_block}\n\n" if brief_block else "")
+                + (f"## Session memory & recent changes\n{memory_block}\n\n" if memory_block else "")
+                + (f"## Quality standards\n{rubric_block}\n\n" if rubric_block else "")
                 + f"## File tree\n{self._tree_text()}\n\n"
                 f"## Repo map (exact signatures & line ranges)\n{outline or '(none)'}\n\n"
                 f"## Notes from earlier rounds\n{chr(10).join(self.notes) or '(none)'}\n\n"
@@ -1238,6 +1329,23 @@ class ProjectAgent:
         self.emit("plan", f"Roadmap saved → `{self._rel(Path(roadmap.md_path))}` ({len(roadmap.steps)} steps, {perf_counter() - started:.1f}s)")
         return roadmap
 
+    def build(self, task: str) -> AgentReport:
+        """OpenCode-style Direct Build Mode: explore -> plan -> implement -> verify in one pass."""
+        roadmap = self.build_roadmap(task)
+        return self.implement(roadmap.json_path)
+
+    @staticmethod
+    def format_refinement_task(previous: Roadmap, feedback: str) -> str:
+        """Combine an existing pending roadmap with user modification instructions."""
+        return (
+            f"{previous.task}\n\n"
+            f"### Previous draft roadmap (`{previous.title}`)\n"
+            f"{previous.to_markdown()}\n\n"
+            f"### User requested revision to this roadmap\n"
+            f"{feedback.strip()}\n"
+            "Revise the roadmap above to incorporate the user's feedback cleanly while keeping existing valid steps."
+        )
+
     def answer(self, task: str) -> str:
         self.scan()
         self.prefetch(task)
@@ -1376,6 +1484,7 @@ class ProjectAgent:
         if failed:
             lines.extend(["", "**Problems:**", *[f"- {item}" for item in failed]])
         lines.append(f"\nRoadmap: `{self._rel(Path(roadmap.md_path))}`")
+        self._save_recent_context(roadmap, changed_files)
         return AgentReport(
             text="\n".join(lines),
             steps_done=len(done_titles),
@@ -1610,6 +1719,11 @@ class ProjectAgent:
             "There is NO restriction on how many lines your REPLACE code may add — write as much code as the feature truly needs."
         )
         brief_block = self.brief.to_prompt_block() if self.brief is not None else ""
+        rubric_block = build_craftsmanship_rubric(
+            f"{roadmap.task}\n{step.title}\n{step.details}",
+            target_files=targets,
+            project_languages=self.brief.languages if self.brief else (),
+        )
         example_path = targets[0] if targets else "src/app.py"
         multi_file_rule = (
             f"- MULTI-FILE STEP: You MUST update ALL coupled target files ({', '.join(f'`{t}`' for t in targets)}) "
@@ -1621,6 +1735,7 @@ class ProjectAgent:
         prompt = (
             f"{self._system_preamble()}\n\n"
             + (f"## Project brief\n{brief_block}\n\n" if brief_block else "")
+            + (f"## Craftsmanship standards\n{rubric_block}\n\n" if rubric_block else "")
             + f"## Approved roadmap: {roadmap.title}\nTask: {roadmap.task}\n{roadmap.summary}\n{steps_text}\n\n"
             f"## CURRENT STEP {index}/{len(roadmap.steps)} (scope: {scope}): {step.title}\n"
             f"{step.details}{reqs_block}\n\n"

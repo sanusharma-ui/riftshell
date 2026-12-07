@@ -59,6 +59,14 @@ _MANIFEST_FILES = (
     "tsconfig.json",
 )
 
+_PROJECT_RULE_FILES = (
+    "RIFTSHELL.md",
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".riftshell/rules.md",
+    ".cursorrules",
+)
+
 
 @dataclass
 class ProjectBrief:
@@ -73,8 +81,10 @@ class ProjectBrief:
     build_command: str = ""
     conventions: list[str] = field(default_factory=list)
     file_count: int = 0
+    rules_file: str = ""
+    custom_rules: str = ""
 
-    def to_prompt_block(self, *, max_chars: int = 1600) -> str:
+    def to_prompt_block(self, *, max_chars: int = 3600) -> str:
         lines = [f"Project: **{self.project_name}** ({self.file_count} files)"]
         if self.languages:
             lines.append(f"- Languages: {', '.join(self.languages)}")
@@ -96,6 +106,8 @@ class ProjectBrief:
             lines.append(f"- Layout: {', '.join(dir_parts)}")
         if self.conventions:
             lines.append(f"- Conventions: {'; '.join(self.conventions[:5])}")
+        if self.custom_rules.strip():
+            lines.append(f"\n### Project instructions (`{self.rules_file}`)\n{self.custom_rules.strip()[:2200]}")
         text = "\n".join(lines)
         return text[:max_chars]
 
@@ -103,7 +115,7 @@ class ProjectBrief:
 def _workspace_fingerprint(root: Path, repo_index: RepoIndex) -> str:
     h = hashlib.sha256()
     h.update(str(len(repo_index.all_paths)).encode("utf-8"))
-    for rel in _MANIFEST_FILES:
+    for rel in (*_MANIFEST_FILES, *_PROJECT_RULE_FILES):
         p = root / rel
         if p.is_file():
             try:
@@ -292,6 +304,17 @@ def build_project_brief(root: Path, repo_index: RepoIndex) -> ProjectBrief:
             except json.JSONDecodeError:
                 pass
 
+    rules_file = ""
+    custom_rules = ""
+    for candidate in _PROJECT_RULE_FILES:
+        p = root / candidate
+        if p.is_file():
+            content = _read_text_safe(p, max_bytes=4096).strip()
+            if content:
+                rules_file = candidate
+                custom_rules = content[:2400]
+                break
+
     return ProjectBrief(
         project_name=project_name,
         fingerprint=fingerprint,
@@ -304,6 +327,8 @@ def build_project_brief(root: Path, repo_index: RepoIndex) -> ProjectBrief:
         build_command=build_cmd,
         conventions=conventions,
         file_count=len(repo_index.all_paths),
+        rules_file=rules_file,
+        custom_rules=custom_rules,
     )
 
 
