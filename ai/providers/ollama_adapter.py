@@ -25,6 +25,7 @@ _CTX_BUCKETS = (4096, 8192, 12288, 16384, 32768, 65536, 131072, CONTEXT_256K)
 _STATE_LOCK = threading.Lock()
 _ENDPOINT_CACHE: dict[str, str] = {}
 _THINK_UNSUPPORTED: set[str] = set()
+_TOOLS_UNSUPPORTED: set[str] = set()
 _CONN_POOL: dict[tuple[str, str, int], http.client.HTTPConnection] = {}
 
 
@@ -223,6 +224,7 @@ def call_ollama(
             last_obj: dict[str, Any] = {}
             tool_calls_acc: list[Any] = []
             total_chars = 0
+            think_chars = 0
             last_tick = monotonic()
             while True:
                 if cancelled and cancelled():
@@ -243,6 +245,16 @@ def call_ollama(
                     raise RuntimeError(str(obj["error"]))
                 last_obj = obj
                 msg_part = obj.get("message")
+                think_piece = str(
+                    (msg_part.get("thinking") if isinstance(msg_part, dict) else None)
+                    or obj.get("thinking")
+                    or ""
+                )
+                if think_piece:
+                    think_chars += len(think_piece)
+                    if on_progress and total_chars == 0 and (monotonic() - last_tick) >= 0.35:
+                        last_tick = monotonic()
+                        on_progress(f"Thinking internally (~{max(1, think_chars // 4):,} tokens)…")
                 piece = (
                     str(msg_part.get("content", ""))
                     if isinstance(msg_part, dict) and "response" not in obj
@@ -253,7 +265,7 @@ def call_ollama(
                     total_chars += len(piece)
                     if on_progress and (monotonic() - last_tick) >= 0.35:
                         last_tick = monotonic()
-                        on_progress(f"Receiving from Ollama ({total_chars} chars)…")
+                        on_progress(f"Writing output ({total_chars:,} chars)…")
                 tc = msg_part.get("tool_calls") if isinstance(msg_part, dict) else obj.get("tool_calls")
                 if isinstance(tc, list):
                     tool_calls_acc.extend(tc)
@@ -271,7 +283,17 @@ def call_ollama(
             else:
                 _return_connection(scheme, host, port, conn)
 
-    def _desired_num_ctx() -> int | None:
+    chat_endpoint = f"{clean_base}/api/chat"
+    tool_key = f"{clean_base}::{model}"
+
+    def _effective_num_predict(include_think: bool) -> int:
+        # Reasoning models (e.g. qwen3:14b) count <think> tokens inside num_predict; reserve +8192 headroom
+        # when thinking is explicitly enabled so internal reasoning (often 4k-6k tokens) never truncates code/JSON.
+        if include_think and resolved_think is True and clean_base not in _THINK_UNSUPPORTED:
+            return min(24_576, max_output_tokens + 8_192)
+        return max_output_tokens
+
+    def _desired_num_ctx(include_think: bool = True) -> int | None:
         env_ctx = os.getenv("OLLAMA_NUM_CTX", "").strip()
         if env_ctx:
             try:
@@ -280,8 +302,9 @@ def call_ollama(
                     return min(CONTEXT_256K, parsed)
             except ValueError:
                 pass
-        # Cap output-headroom inside KV sizing at 4096 so High/Agentic modes don't thrash T4 VRAM on short turns.
-        needed = estimated_tokens(prompt) + min(max_output_tokens, 4096) + 512
+        think_headroom = 8192 if (include_think and resolved_think is True and clean_base not in _THINK_UNSUPPORTED) else 0
+        # Cap output-headroom inside KV sizing so High/Agentic modes don't thrash T4 VRAM on short turns.
+        needed = estimated_tokens(prompt) + min(max_output_tokens, 4096) + think_headroom + 512
         if needed > 4096:
             return _bucket_num_ctx(needed)
         return None
@@ -292,9 +315,12 @@ def call_ollama(
         include_num_ctx: bool = True,
         include_think: bool = True,
     ) -> dict[str, Any]:
-        options: dict[str, Any] = {"temperature": 0.1, "num_predict": max_output_tokens}
+        options: dict[str, Any] = {
+            "temperature": 0.1,
+            "num_predict": _effective_num_predict(include_think),
+        }
         if include_num_ctx:
-            num_ctx = _desired_num_ctx()
+            num_ctx = _desired_num_ctx(include_think=include_think)
             if num_ctx is not None:
                 options["num_ctx"] = num_ctx
         body: dict[str, Any] = {
@@ -310,7 +336,39 @@ def call_ollama(
             body["format"] = "json"
         return body
 
+    def _build_chat_tools_body(*, include_num_ctx: bool = True, include_think: bool = True) -> dict[str, Any]:
+        options: dict[str, Any] = {
+            "temperature": 0.1,
+            "num_predict": _effective_num_predict(include_think),
+        }
+        if include_num_ctx:
+            num_ctx = _desired_num_ctx(include_think=include_think)
+            if num_ctx is not None:
+                options["num_ctx"] = num_ctx
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "tools": [spec.to_openai_tool() for spec in tools],
+            "stream": False,
+            "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "15m"),
+            "options": options,
+        }
+        if include_think and resolved_think is not None and clean_base not in _THINK_UNSUPPORTED:
+            body["think"] = resolved_think
+        return body
+
     def _run_generate(use_format_json: bool, *, include_num_ctx: bool = True, include_think: bool = True) -> dict[str, Any]:
+        if tools and not conversation and tool_key not in _TOOLS_UNSUPPORTED:
+            chat_body = _build_chat_tools_body(include_num_ctx=include_num_ctx, include_think=include_think)
+            try:
+                return _stream_generate(chat_body, target_url=chat_endpoint) if use_fast_pool else _post_json(chat_body, target_url=chat_endpoint)
+            except RuntimeError as exc:
+                low = str(exc).lower()
+                if "http 400" in low and "tool" in low:
+                    with _STATE_LOCK:
+                        _TOOLS_UNSUPPORTED.add(tool_key)
+                else:
+                    raise
         body = _build_generate_body(
             use_format_json,
             include_num_ctx=include_num_ctx,

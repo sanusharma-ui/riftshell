@@ -34,7 +34,7 @@ SENSITIVE_FILENAMES: frozenset[str] = frozenset(
 )
 
 READ_ONLY_TOOLS: frozenset[str] = frozenset(
-    {"read_file", "list_dir", "search_code", "check_health"}
+    {"read_file", "read_symbol", "find_symbol", "repo_map", "list_dir", "search_code", "check_health"}
 )
 
 EFFECT_TOOLS: frozenset[str] = frozenset(
@@ -56,6 +56,46 @@ CORE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 "end_line": {"type": "integer", "description": "1-based inclusive end line (default 250)."},
             },
             "required": ["path"],
+        },
+    ),
+    ToolSpec(
+        name="read_symbol",
+        description=(
+            "Read the exact complete definition (with line numbers) of a class, function, or "
+            "`ClassName.method` in the workspace using the AST/symbol index."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string", "description": "Function, class, or Class.method name to read."},
+                "path": {"type": "string", "description": "Optional relative file path to narrow the lookup."},
+                "max_lines": {"type": "integer", "description": "Maximum lines to return (default 220)."},
+            },
+            "required": ["symbol"],
+        },
+    ),
+    ToolSpec(
+        name="find_symbol",
+        description="Search the AST/symbol index across the entire codebase for matching classes, functions, or methods.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Symbol name or substring to find."},
+                "path": {"type": "string", "description": "Optional path substring filter (e.g. 'ai/')."},
+                "limit": {"type": "integer", "description": "Maximum matches to return (default 25)."},
+            },
+            "required": ["query"],
+        },
+    ),
+    ToolSpec(
+        name="repo_map",
+        description="Get a compact, signature-rich architectural map of workspace files, classes, functions, and imports.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "max_chars": {"type": "integer", "description": "Maximum characters to return (default 6000)."},
+            },
+            "required": [],
         },
     ),
     ToolSpec(
@@ -225,6 +265,18 @@ class WorkspaceToolExecutor:
         self.taint = taint
         self.max_file_chars = max_file_chars
         self.staged_files: dict[Path, str] = {}
+        self._repo_index = None
+
+    def _get_repo_index(self):
+        if self._repo_index is None:
+            from ai.engine.repo_index import RepoIndex
+
+            self._repo_index = RepoIndex(
+                self.workspace_root,
+                allow_outside_workspace=self.allow_outside_workspace,
+            )
+            self._repo_index.scan()
+        return self._repo_index
 
     def _resolve_allowed(self, raw_path: str) -> tuple[Path | None, str]:
         cleaned = (raw_path or ".").strip().strip("\"'")
@@ -243,6 +295,12 @@ class WorkspaceToolExecutor:
         args = call.arguments or {}
         if name == "read_file":
             return self._read_file(args)
+        if name == "read_symbol":
+            return self._read_symbol(args)
+        if name == "find_symbol":
+            return self._find_symbol(args)
+        if name == "repo_map":
+            return self._repo_map(args)
         if name == "list_dir":
             return self._list_dir(args)
         if name == "search_code":
@@ -327,6 +385,41 @@ class WorkspaceToolExecutor:
 
         header = f"File: {raw_path} (lines {start}-{end} of {total})"
         return ToolStepOutcome(observation=f"{header}\n{numbered}")
+
+    def _read_symbol(self, args: dict[str, Any]) -> ToolStepOutcome:
+        symbol = str(args.get("symbol", "")).strip()
+        if not symbol:
+            return ToolStepOutcome(observation="read_symbol requires a non-empty 'symbol'.", recoverable_error=True)
+        rel_path = str(args.get("path", "") or "").strip()
+        max_lines = max(20, min(400, int(args.get("max_lines") or 220)))
+        text, info = self._get_repo_index().read_symbol(symbol, rel_path=rel_path, max_lines=max_lines)
+        if info is None:
+            return ToolStepOutcome(observation=text, recoverable_error=True)
+        if len(text) > self.max_file_chars:
+            text = text[: self.max_file_chars] + "\n... (output truncated to mode file budget)"
+        if self.taint is not None:
+            self.taint.observe_workspace_text(info.file, text)
+        return ToolStepOutcome(observation=text)
+
+    def _find_symbol(self, args: dict[str, Any]) -> ToolStepOutcome:
+        query = str(args.get("query", "")).strip()
+        if not query:
+            return ToolStepOutcome(observation="find_symbol requires a non-empty 'query'.", recoverable_error=True)
+        path_filter = str(args.get("path", "") or "").strip()
+        limit = max(1, min(60, int(args.get("limit") or 25)))
+        matches = self._get_repo_index().find_symbol(query, file_filter=path_filter, limit=limit)
+        if not matches:
+            return ToolStepOutcome(observation=f"No symbols matching '{query}' found.")
+        lines = [f"Symbol matches ({len(matches)}):"]
+        for sym in matches:
+            doc = f"  # {sym.docstring}" if sym.docstring else ""
+            lines.append(f"- {sym.file}:{sym.start_line}-{sym.end_line} | {sym.signature}{doc}")
+        return ToolStepOutcome(observation="\n".join(lines))
+
+    def _repo_map(self, args: dict[str, Any]) -> ToolStepOutcome:
+        max_chars = max(1_000, min(20_000, int(args.get("max_chars") or 6_000)))
+        rendered = self._get_repo_index().render_repo_map(max_chars=max_chars)
+        return ToolStepOutcome(observation=rendered or "(no indexed code symbols in workspace)")
 
     def _list_dir(self, args: dict[str, Any]) -> ToolStepOutcome:
         raw_path = str(args.get("path", ".") or ".").strip()

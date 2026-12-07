@@ -77,15 +77,17 @@ def pending_action_reply(text: str) -> str | None:
     if normalized in {
         "approve", "approved", "yes", "yep", "y", "ok", "okay", "haan", "han",
         "proceed", "go ahead", "kar do", "karo", "likh do", "save it",
+        "implement", "implement it", "do it", "run it", "build it", "banao",
     }:
         return "approve"
 
     has_affirmation = bool(
-        re.match(r"^(?:yes|yep|ok|okay|haan|han|sure|please)\b", normalized)
+        re.match(r"^(?:yes|yep|ok|okay|haan|han|sure|please|chalo|ab)\b", normalized)
     )
     has_apply_instruction = bool(
         re.search(
-            r"\b(?:apply|approve|proceed|save|push|write|go ahead|kar do|karo|likh do|daal do)\b",
+            r"\b(?:apply|approve|proceed|save|push|write|implement|execute|build|run|start|do|"
+            r"go ahead|kar do|karo|likh do|daal do|banao|chala do)\b",
             normalized,
         )
     )
@@ -93,7 +95,8 @@ def pending_action_reply(text: str) -> str | None:
         return "approve"
     if re.search(
         r"\b(?:apply (?:it|this|the changes?)|write (?:it|this code)|save (?:it|this)|"
-        r"changes? apply karo|code likh do)\b",
+        r"implement (?:it|this|(?:my|the) (?:task|plan|roadmap|changes?))|"
+        r"changes? apply karo|code likh do|task implement karo)\b",
         normalized,
     ):
         return "approve"
