@@ -121,6 +121,11 @@ def _make_vector_icon(kind: str, color_hex: str = "#9A8FB2", accent_hex: str = "
         path.lineTo(9.8, 5.0)
         path.lineTo(11.4, 6.5)
         p.drawPath(path)
+    elif kind == "menu":
+        pen_m = QPen(c, 1.9, Qt.SolidLine, Qt.RoundCap)
+        p.setPen(pen_m)
+        for y in (7.0, 12.0, 17.0):
+            p.drawLine(QPointF(4.5, y), QPointF(19.5, y))
 
     p.end()
     return QIcon(pix)
@@ -282,12 +287,20 @@ class CustomTitleBar(QWidget):
         self.setFixedHeight(46)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(16, 4, 10, 0)
-        layout.setSpacing(8)
+        layout.setContentsMargins(10, 3, 8, 0)
+        layout.setSpacing(6)
+
+        self.menu_btn = QPushButton()
+        self.menu_btn.setObjectName("titleActionBtn")
+        self.menu_btn.setFixedSize(34, 32)
+        self.menu_btn.setIcon(_make_vector_icon("menu", "#C9D1D9", "#4F8CFF", 18))
+        self.menu_btn.setToolTip("Menu — Projects, Sessions & Tools")
+        self.menu_btn.setCursor(Qt.PointingHandCursor)
+        layout.addWidget(self.menu_btn)
 
         self.icon_label = QLabel()
         self.icon_label.setObjectName("titleIcon")
-        self.icon_label.setFixedSize(18, 18)
+        self.icon_label.setFixedSize(16, 16)
         self.icon_label.setScaledContents(True)
         icon_path = Path(__file__).resolve().parent.parent / "assets" / "icon.png"
         if icon_path.exists():
@@ -304,38 +317,59 @@ class CustomTitleBar(QWidget):
 
         layout.addStretch(1)
 
-        self.center_pill = QLabel("•   WORKSPACE   //   riftshell", self)
+        self.center_pill = QPushButton("📁  WORKSPACE  ·  riftshell  ▾", self)
         self.center_pill.setObjectName("titleCenterPill")
-        self.center_pill.setAlignment(Qt.AlignCenter)
-        self.center_pill.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.center_pill.setToolTip("Switch or open a project folder")
+        self.center_pill.setCursor(Qt.PointingHandCursor)
         self.center_pill.show()
+
+        self.files_toggle_btn = QPushButton("Files")
+        self.files_toggle_btn.setObjectName("titleActionBtn")
+        self.files_toggle_btn.setToolTip("Toggle Project Files & Changes (Ctrl+B)")
+        self.files_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.files_toggle_btn.setFixedHeight(28)
+
+        self.orbit_toggle_btn = QPushButton("Orbit")
+        self.orbit_toggle_btn.setObjectName("titleActionBtn")
+        self.orbit_toggle_btn.setToolTip("Toggle Orbit AI Panel")
+        self.orbit_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.orbit_toggle_btn.setFixedHeight(28)
+
+        layout.addWidget(self.files_toggle_btn)
+        layout.addWidget(self.orbit_toggle_btn)
 
         self.setCursor(Qt.ArrowCursor)
         self.min_btn = QPushButton("—")
         self.min_btn.setObjectName("titleMinBtn")
         self.min_btn.setToolTip("Minimize")
-        self.min_btn.setFixedSize(44, 36)
+        self.min_btn.setFixedSize(44, 34)
         self.min_btn.setCursor(Qt.ArrowCursor)
 
         self.max_btn = QPushButton("□")
         self.max_btn.setObjectName("titleMaxBtn")
         self.max_btn.setToolTip("Maximize / Restore")
-        self.max_btn.setFixedSize(44, 36)
+        self.max_btn.setFixedSize(44, 34)
         self.max_btn.setCursor(Qt.ArrowCursor)
 
         self.close_btn = QPushButton("✕")
         self.close_btn.setObjectName("titleCloseBtn")
         self.close_btn.setToolTip("Close")
-        self.close_btn.setFixedSize(44, 36)
+        self.close_btn.setFixedSize(44, 34)
         self.close_btn.setCursor(Qt.ArrowCursor)
 
         layout.addWidget(self.min_btn)
         layout.addWidget(self.max_btn)
         layout.addWidget(self.close_btn)
 
-        self.min_btn.clicked.connect(self.parent_window.showMinimized)
+        self.min_btn.clicked.connect(self._on_minimize_clicked)
         self.max_btn.clicked.connect(self._toggle_maximize)
         self.close_btn.clicked.connect(self.parent_window.close)
+
+    def _on_minimize_clicked(self):
+        if hasattr(self.parent_window, "animate_minimize"):
+            self.parent_window.animate_minimize()
+        else:
+            self.parent_window.showMinimized()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

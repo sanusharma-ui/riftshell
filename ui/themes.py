@@ -524,16 +524,36 @@ QLabel#titleBadge {{
     font-weight: 600;
 }}
 
-QLabel#titleCenterPill {{
-    background-color: rgba(18, 13, 30, 0.40);
+QLabel#titleCenterPill, QPushButton#titleCenterPill {{
+    background-color: {input_fill};
+    color: {theme.text};
+    border: 1px solid {theme.panelBorder};
+    border-radius: 7px;
+    padding: 3px 16px;
+    font-size: 12px;
+    font-family: {ui_font};
+    font-weight: 500;
+}}
+
+QPushButton#titleCenterPill:hover {{
+    border-color: {theme.accent};
+    background-color: {button_fill};
+}}
+
+QPushButton#titleActionBtn {{
+    background-color: transparent;
     color: {theme.textMuted};
-    border: 1px solid rgba(255, 255, 255, 0.03);
-    border-radius: 14px;
-    padding: 4px 20px;
-    font-size: 11.5px;
-    font-family: {mono_font};
-    font-weight: 600;
-    letter-spacing: 0.8px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 3px 9px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+QPushButton#titleActionBtn:hover {{
+    background-color: {input_fill};
+    color: {theme.text};
+    border-color: {theme.panelBorder};
 }}
 
 QPushButton#titleMinBtn, QPushButton#titleMaxBtn, QPushButton#titleCloseBtn {{
@@ -1227,10 +1247,62 @@ QPushButton#explorerIconBtn:hover {{
     background-color: {input_fill};
 }}
 
-QLabel#explorerProjectTitle {{
+QLabel#explorerProjectTitle, QPushButton#explorerProjectBtn {{
+    background-color: transparent;
     color: {theme.text};
+    border: none;
+    border-bottom: 1px solid {theme.panelBorder};
+    border-radius: 0px;
+    padding: 7px 12px;
+    text-align: left;
     font-size: 12px;
     font-weight: 600;
+}}
+
+QPushButton#explorerProjectBtn:hover {{
+    background-color: {input_fill};
+    color: {theme.accent_alt};
+}}
+
+QPushButton#contextPillBtn {{
+    background-color: transparent;
+    color: {theme.textMuted};
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 2px 8px;
+    font-size: 11.5px;
+    font-family: {ui_font};
+}}
+
+QPushButton#contextPillBtn:hover {{
+    background-color: {input_fill};
+    color: {theme.text};
+    border-color: {theme.panelBorder};
+}}
+
+QMenu {{
+    background-color: {panel_fill};
+    color: {theme.text};
+    border: 1px solid {theme.panelBorder};
+    border-radius: 8px;
+    padding: 5px;
+}}
+
+QMenu::item {{
+    padding: 6px 22px 6px 12px;
+    border-radius: 5px;
+    font-size: 12.5px;
+}}
+
+QMenu::item:selected {{
+    background-color: {theme.selection};
+    color: {theme.text};
+}}
+
+QMenu::separator {{
+    height: 1px;
+    background-color: {theme.panelBorder};
+    margin: 4px 6px;
 }}
 
 QTreeWidget#workspaceFileTree {{

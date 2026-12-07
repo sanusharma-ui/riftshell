@@ -10,7 +10,19 @@ import ctypes
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPointF, QSettings, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QPoint,
+    QPointF,
+    QPropertyAnimation,
+    QSettings,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -24,6 +36,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QInputDialog,
@@ -31,6 +44,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSplitter,
@@ -113,6 +127,9 @@ class MainWindow(QMainWindow):
         self._left_collapsed = True
         self._right_collapsed = True
         self._explorer_collapsed = False
+        self._shown_once = False
+        self._close_fade_done = False
+        self._recent_projects_cache: list[str] | None = None
         self.setWindowTitle(f"RiftShell v{__version__} — Developer Workspace")
         icon_path = Path(__file__).resolve().parent.parent / "assets" / "icon.ico"
         if icon_path.exists():
@@ -200,6 +217,14 @@ class MainWindow(QMainWindow):
 
     def _build_workspace(self):
         self.title_bar = CustomTitleBar(self)
+        self.title_bar.menu_btn.clicked.connect(self.show_hamburger_menu)
+        self.title_bar.center_pill.clicked.connect(
+            lambda: self.show_project_switcher_menu(
+                self.title_bar.center_pill.mapToGlobal(QPoint(0, self.title_bar.center_pill.height() + 4))
+            )
+        )
+        self.title_bar.files_toggle_btn.clicked.connect(self.toggle_file_explorer)
+        self.title_bar.orbit_toggle_btn.clicked.connect(self.toggle_orbit)
         root = QSplitter(Qt.Horizontal)
         root.setHandleWidth(2)
         root.setChildrenCollapsible(False)
@@ -225,6 +250,8 @@ class MainWindow(QMainWindow):
         self.file_explorer.setMaximumWidth(340)
         self.file_explorer.file_activated.connect(self._on_explorer_file_activated)
         self.file_explorer.collapse_requested.connect(lambda: self.set_explorer_collapsed(True))
+        self.file_explorer.project_menu_requested.connect(self.show_project_switcher_menu)
+        self.file_explorer.open_folder_requested.connect(self.open_project_folder_dialog)
         root.addWidget(self.file_explorer)
 
         self.right_panel_stack = QStackedWidget()
@@ -408,23 +435,25 @@ class MainWindow(QMainWindow):
     def set_left_collapsed(self, collapsed: bool):
         self._left_collapsed = bool(collapsed)
         if self._left_collapsed:
-            self.left_panel_stack.setCurrentWidget(self.left_rail)
-            self.left_panel_stack.setFixedWidth(78)
+            self.left_panel_stack.setVisible(False)
+            self.left_panel_stack.setFixedWidth(0)
         else:
             self.left_panel_stack.setCurrentWidget(self.sidebar_expanded)
             self.left_panel_stack.setMinimumWidth(255)
             self.left_panel_stack.setMaximumWidth(320)
+            self.left_panel_stack.setVisible(True)
         self._sync_splitter_sizes()
 
     def set_right_collapsed(self, collapsed: bool):
         self._right_collapsed = bool(collapsed)
         if self._right_collapsed:
-            self.right_panel_stack.setCurrentWidget(self.right_rail)
-            self.right_panel_stack.setFixedWidth(84)
+            self.right_panel_stack.setVisible(False)
+            self.right_panel_stack.setFixedWidth(0)
         else:
             self.right_panel_stack.setCurrentWidget(self.orbit_wrapper)
             self.right_panel_stack.setMinimumWidth(345)
             self.right_panel_stack.setMaximumWidth(490)
+            self.right_panel_stack.setVisible(True)
         self._sync_splitter_sizes()
 
     def set_explorer_collapsed(self, collapsed: bool):
@@ -435,6 +464,175 @@ class MainWindow(QMainWindow):
 
     def toggle_file_explorer(self):
         self.set_explorer_collapsed(not self._explorer_collapsed)
+
+    def recent_projects(self) -> list[str]:
+        import json
+
+        candidates: list[str] = []
+        if self._recent_projects_cache is not None:
+            candidates.extend(self._recent_projects_cache)
+
+        raw_json = self.settings.value("workspace/recent_projects_json", "", type=str)
+        raw: object = []
+        if raw_json:
+            try:
+                raw = json.loads(raw_json)
+            except ValueError:
+                raw = []
+        if not raw:
+            legacy = self.settings.value("workspace/recent_projects", [])
+            raw = [legacy] if isinstance(legacy, str) else (legacy if isinstance(legacy, list) else [])
+        if isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, str):
+                    candidates.append(item)
+
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in candidates:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            p = Path(item).expanduser().resolve(strict=False)
+            key = str(p).lower()
+            if p.is_dir() and key not in seen:
+                seen.add(key)
+                cleaned.append(str(p))
+        self._recent_projects_cache = cleaned[:10]
+        return list(self._recent_projects_cache)
+
+    def record_recent_project(self, folder: Path | str) -> None:
+        import json
+
+        resolved = Path(folder).expanduser().resolve(strict=False)
+        if not resolved.is_dir():
+            return
+        target_str = str(resolved)
+        existing = [p for p in self.recent_projects() if p.lower() != target_str.lower()]
+        updated = [target_str, *existing][:10]
+        self._recent_projects_cache = list(updated)
+        self.settings.setValue("workspace/recent_projects_json", json.dumps(updated))
+        self.settings.sync()
+
+    def switch_active_project(self, folder: Path | str) -> bool:
+        resolved = Path(folder).expanduser().resolve(strict=False)
+        if not resolved.is_dir():
+            return False
+        self.record_recent_project(resolved)
+        session = self.current_session()
+        if session is not None and hasattr(session, "switch_directory"):
+            session.switch_directory(resolved)
+        else:
+            self.new_session(start_dir=resolved, title=resolved.name or str(resolved))
+        if hasattr(self, "file_explorer"):
+            if self._explorer_collapsed:
+                self.set_explorer_collapsed(False)
+            self.file_explorer.set_root(resolved, force=True)
+        self._refresh_workspace()
+        return True
+
+    def open_project_folder_dialog(self, *, in_new_tab: bool = False) -> bool:
+        session = self.current_session()
+        start_dir = str(session.shell.ctx.cwd) if session else str(Path.home())
+        chosen = QFileDialog.getExistingDirectory(self, "Open Project Folder", start_dir)
+        if not chosen:
+            return False
+        target = Path(chosen).resolve(strict=False)
+        self.record_recent_project(target)
+        if in_new_tab or session is None:
+            self.new_session(start_dir=target, title=target.name or str(target))
+            return True
+        return self.switch_active_project(target)
+
+    def show_project_switcher_menu(self, global_pos: QPoint) -> None:
+        menu = QMenu(self)
+        open_act = menu.addAction("📁  Open Project Folder…\tCtrl+O")
+        new_tab_act = menu.addAction("+   Open Folder in New Terminal Tab…")
+        recents = self.recent_projects()
+        current_cwd = ""
+        if session := self.current_session():
+            current_cwd = str(Path(session.shell.ctx.cwd).resolve(strict=False)).lower()
+        recent_actions = {}
+        if recents:
+            menu.addSeparator()
+            header_act = menu.addAction("Recent Projects")
+            header_act.setEnabled(False)
+            for proj in recents:
+                name = Path(proj).name or proj
+                mark = "✓  " if proj.lower() == current_cwd else "    "
+                act = menu.addAction(f"{mark}{name}   —   {proj}")
+                recent_actions[act] = Path(proj)
+        chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
+        if chosen is open_act:
+            self.open_project_folder_dialog(in_new_tab=False)
+        elif chosen is new_tab_act:
+            self.open_project_folder_dialog(in_new_tab=True)
+        elif chosen in recent_actions:
+            self.switch_active_project(recent_actions[chosen])
+
+    def show_hamburger_menu(self) -> None:
+        menu = QMenu(self)
+        act_new = menu.addAction("+   New Terminal Session\tCtrl+Shift+T")
+        act_open = menu.addAction("📁  Open Project Folder…\tCtrl+O")
+
+        recents = self.recent_projects()
+        recent_actions = {}
+        if recents:
+            recent_sub = menu.addMenu("Recent Projects")
+            for proj in recents:
+                name = Path(proj).name or proj
+                act = recent_sub.addAction(f"{name}   ({proj})")
+                recent_actions[act] = Path(proj)
+
+        menu.addSeparator()
+        files_label = "Hide Files Explorer\tCtrl+B" if not self._explorer_collapsed else "Show Files Explorer\tCtrl+B"
+        orbit_label = "Show Orbit AI Panel" if self._right_collapsed else "Hide Orbit AI Panel"
+        tools_label = "Show Tools Sidebar" if self._left_collapsed else "Hide Tools Sidebar"
+        act_files = menu.addAction(files_label)
+        act_orbit = menu.addAction(orbit_label)
+        act_modes = menu.addAction("Orbit Execution Modes…")
+        act_tools = menu.addAction(tools_label)
+
+        menu.addSeparator()
+        act_palette = menu.addAction("Command Palette…\tCtrl+K")
+        act_history = menu.addAction("Command History…")
+        act_explorer = menu.addAction("Command Explorer…")
+        act_plugins = menu.addAction("Manage Extensions…")
+        act_updates = menu.addAction("Check for Updates")
+        menu.addSeparator()
+        act_settings = menu.addAction("Workspace Settings…\tCtrl+,")
+
+        pos = self.title_bar.menu_btn.mapToGlobal(QPoint(0, self.title_bar.menu_btn.height() + 4))
+        chosen = menu.exec(pos)
+        if chosen is None:
+            return
+        if chosen is act_new:
+            self.new_session()
+        elif chosen is act_open:
+            self.open_project_folder_dialog()
+        elif chosen in recent_actions:
+            self.switch_active_project(recent_actions[chosen])
+        elif chosen is act_files:
+            self.toggle_file_explorer()
+        elif chosen is act_orbit:
+            self.toggle_orbit()
+        elif chosen is act_modes:
+            self.orbit._edit_modes()
+        elif chosen is act_tools:
+            self.set_left_collapsed(not self._left_collapsed)
+        elif chosen is act_palette:
+            self.open_palette()
+        elif chosen is act_history:
+            self.show_history()
+        elif chosen is act_explorer:
+            self.show_command_explorer()
+        elif chosen is act_plugins:
+            self.show_plugins()
+        elif chosen is act_updates:
+            self.update_controller.check(silent=False)
+        elif chosen is act_settings:
+            self.open_settings()
 
     def _on_explorer_file_activated(self, rel_path: str, _abs_path: str):
         session = self.current_session()
@@ -454,10 +652,10 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "root_splitter"):
             return
         total = max(1080, self.width())
-        left_w = 78 if self._left_collapsed else 265
+        left_w = 0 if self._left_collapsed else 260
         explorer_w = 0 if getattr(self, "_explorer_collapsed", False) else 255
-        right_w = 84 if self._right_collapsed else 355
-        center_w = max(460, total - left_w - explorer_w - right_w)
+        right_w = 0 if self._right_collapsed else 360
+        center_w = max(480, total - left_w - explorer_w - right_w)
         if hasattr(self, "file_explorer"):
             self.root_splitter.setSizes([left_w, center_w, explorer_w, right_w])
         else:
@@ -580,6 +778,7 @@ class MainWindow(QMainWindow):
 
     def _install_shortcuts(self):
         QShortcut(QKeySequence("Ctrl+K"), self, activated=self.open_palette)
+        QShortcut(QKeySequence("Ctrl+O"), self, activated=self.open_project_folder_dialog)
         QShortcut(QKeySequence("Ctrl+B"), self, activated=self.toggle_file_explorer)
         QShortcut(QKeySequence("Ctrl+Shift+T"), self, activated=self.new_session)
         QShortcut(QKeySequence("Ctrl+,"), self, activated=self.open_settings)
@@ -696,10 +895,11 @@ class MainWindow(QMainWindow):
             self.tabs.setTabText(index, tab.title)
         self.session_list.blockSignals(False)
         if session:
+            self.record_recent_project(session.shell.ctx.cwd)
             if hasattr(self, "title_bar"):
                 current_cwd = str(session.shell.ctx.cwd)
                 folder_name = Path(current_cwd).name or current_cwd
-                self.title_bar.set_workspace_text(f"📁  {folder_name}")
+                self.title_bar.set_workspace_text(f"📁  {folder_name}  ▾")
             if hasattr(session, "refresh_workspace_context"):
                 session.refresh_workspace_context()
             if hasattr(self, "file_explorer"):
@@ -1179,7 +1379,54 @@ class MainWindow(QMainWindow):
         )
         self.orbit.show_execution_result(command, result)
 
+    @staticmethod
+    def _animations_enabled() -> bool:
+        app = QApplication.instance()
+        if app is None:
+            return False
+        return app.platformName().lower() not in {"offscreen", "minimal"}
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._shown_once:
+            self._shown_once = True
+            if self._animations_enabled():
+                self.setWindowOpacity(0.0)
+                anim = QPropertyAnimation(self, b"windowOpacity", self)
+                anim.setDuration(185)
+                anim.setStartValue(0.0)
+                anim.setEndValue(1.0)
+                anim.setEasingCurve(QEasingCurve.OutCubic)
+                self._open_anim = anim
+                anim.start()
+        elif self.windowOpacity() < 0.99 and not getattr(self, "_close_fade_running", False):
+            self.setWindowOpacity(1.0)
+
+    def animate_minimize(self) -> None:
+        if not self._animations_enabled() or not self.isVisible():
+            self.showMinimized()
+            return
+        anim = QPropertyAnimation(self, b"windowOpacity", self)
+        anim.setDuration(120)
+        anim.setStartValue(self.windowOpacity())
+        anim.setEndValue(0.0)
+        anim.setEasingCurve(QEasingCurve.InCubic)
+
+        def _finish_min():
+            self.showMinimized()
+            self.setWindowOpacity(1.0)
+
+        anim.finished.connect(_finish_min)
+        self._min_anim = anim
+        anim.start()
+
     def closeEvent(self, event):
+        if self._close_fade_done:
+            event.accept()
+            return
+        if getattr(self, "_close_fade_running", False):
+            event.ignore()
+            return
         if any(worker.isRunning() for worker in self.orbit.findChildren(QThread)):
             QMessageBox.warning(
                 self,
@@ -1214,6 +1461,24 @@ class MainWindow(QMainWindow):
             return
         self.telegram_service.stop()
         self.settings.sync()
+        if self._animations_enabled() and self.isVisible():
+            event.ignore()
+            self._close_fade_running = True
+            anim = QPropertyAnimation(self, b"windowOpacity", self)
+            anim.setDuration(155)
+            anim.setStartValue(max(0.15, self.windowOpacity()))
+            anim.setEndValue(0.0)
+            anim.setEasingCurve(QEasingCurve.InCubic)
+
+            def _complete_close():
+                self._close_fade_running = False
+                self._close_fade_done = True
+                self.close()
+
+            anim.finished.connect(_complete_close)
+            self._close_anim = anim
+            anim.start()
+            return
         event.accept()
 
 

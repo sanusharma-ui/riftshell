@@ -72,19 +72,28 @@ def test_main_window_calm_hero_context_strip_explorer_sync_and_live_progress(tmp
     try:
         session = window.current_session()
         assert session is not None
-        assert "What are we building" in session.hero_title.text()
+        # Universal clean greeting without leaking git/OS handles like Sanu00
+        assert session.hero_title.text() == "What are we building today?"
         assert not window.file_explorer.isHidden()
 
-        # Simulate user changing directory (`cd`) to another project: explorer & context strip auto-update!
+        # Bulky left & right vertical icon rails are completely hidden when collapsed; Hamburger menu replaces them
+        assert window.left_panel_stack.isHidden()
+        assert window.right_panel_stack.isHidden()
+        assert window.title_bar.menu_btn is not None
+        assert isinstance(session.ctx_host_pill.text(), str) and "This Computer" in session.ctx_host_pill.text()
+
+        # Switching active project updates terminal cwd, explorer header, and persists to recent_projects()
         new_proj = tmp_path / "my_webapp"
         new_proj.mkdir()
         (new_proj / "app.js").write_text("console.log(1);\n", encoding="utf-8")
-        session.shell.ctx.cwd = new_proj
-        window._refresh_workspace()
+        assert window.switch_active_project(new_proj) is True
         app.processEvents()
 
+        assert session.shell.ctx.cwd == new_proj.resolve(strict=False)
         assert "my_webapp" in session.ctx_project_pill.text()
         assert "my_webapp" in window.file_explorer.project_header.text()
+        assert "my_webapp" in window.title_bar.center_pill.text()
+        assert any("my_webapp" in p for p in window.recent_projects())
 
         # Double-clicking a file in Explorer inserts `@orbit app.js ` into the composer
         window._on_explorer_file_activated("app.js", str(new_proj / "app.js"))

@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from time import perf_counter
 
-from PySide6.QtCore import QSettings, QStringListModel, Qt, QThread, Signal
+from PySide6.QtCore import QPoint, QSettings, QStringListModel, Qt, QThread, Signal
 from PySide6.QtGui import QFont, QTextOption
 from PySide6.QtWidgets import (
     QApplication,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPushButton,
     QStackedWidget,
@@ -39,19 +40,15 @@ from ui.themes import build_stylesheet, get_theme
 from ui.widgets import HeroLogoWidget, HUDFrame, _mw_attr
 
 
-def _resolve_friendly_user_name() -> str:
-    raw_user = (os.environ.get("USERNAME") or os.environ.get("USER") or "").strip()
-    if raw_user and raw_user.lower() not in {"admin", "administrator", "user", "default", "root", "guest"}:
-        return raw_user.split()[0].title()
-    gitconfig = Path.home() / ".gitconfig"
-    if gitconfig.is_file():
-        try:
-            text = gitconfig.read_text(encoding="utf-8", errors="replace")
-            if m := re.search(r"^\s*name\s*=\s*([A-Za-z][A-Za-z0-9_-]*)", text, flags=re.MULTILINE):
-                return m.group(1).strip()
-        except OSError:
-            pass
-    return raw_user.title() if raw_user else ""
+def _resolve_hero_greeting() -> str:
+    """Return a clean, universal hero headline without leaking OS/git handles."""
+    try:
+        custom = QSettings("RiftShell", "RiftShell").value("appearance/display_name", "", type=str).strip()
+        if custom:
+            return f"What are we building, {custom}?"
+    except Exception:
+        pass
+    return "What are we building today?"
 
 
 def _fast_git_branch(cwd: Path) -> str:
@@ -267,20 +264,33 @@ class TerminalSession(QWidget):
         self.cancel_button.setEnabled(False)
         self.cancel_button.setVisible(False)
 
-        # Attached Copilot-style context metadata strip directly above the composer
+        # Attached Copilot-style interactive context strip directly above the composer
         self.context_strip = QFrame()
         self.context_strip.setObjectName("contextStripBar")
         ctx_row = QHBoxLayout(self.context_strip)
-        ctx_row.setContentsMargins(10, 4, 10, 4)
-        ctx_row.setSpacing(8)
-        self.ctx_host_pill = QLabel("This Computer")
-        self.ctx_host_pill.setObjectName("contextMetaPill")
-        self.ctx_project_pill = QLabel(f"📁 {Path(shell.ctx.cwd).name or shell.ctx.cwd}")
-        self.ctx_project_pill.setObjectName("contextMetaPill")
+        ctx_row.setContentsMargins(6, 3, 6, 3)
+        ctx_row.setSpacing(4)
+        self.ctx_host_pill = QPushButton("This Computer ▾")
+        self.ctx_host_pill.setObjectName("contextPillBtn")
+        self.ctx_host_pill.setCursor(Qt.PointingHandCursor)
+        self.ctx_host_pill.setToolTip("Local PC actions — Open in Explorer, Copy Path, Switch Drive")
+        self.ctx_host_pill.clicked.connect(self._show_host_menu)
+
+        self.ctx_project_pill = QPushButton(f"📁 {Path(shell.ctx.cwd).name or shell.ctx.cwd} ▾")
+        self.ctx_project_pill.setObjectName("contextPillBtn")
+        self.ctx_project_pill.setCursor(Qt.PointingHandCursor)
+        self.ctx_project_pill.setToolTip("Open a project folder or switch between recent projects")
+        self.ctx_project_pill.clicked.connect(self._show_project_menu)
+
         self.ctx_branch_pill = QLabel("")
         self.ctx_branch_pill.setObjectName("contextMetaPill")
-        self.ctx_agent_pill = QLabel("◈ Orbit")
-        self.ctx_agent_pill.setObjectName("contextMetaPill")
+
+        self.ctx_agent_pill = QPushButton("◈ Orbit")
+        self.ctx_agent_pill.setObjectName("contextPillBtn")
+        self.ctx_agent_pill.setCursor(Qt.PointingHandCursor)
+        self.ctx_agent_pill.setToolTip("Open or hide Orbit AI Panel")
+        self.ctx_agent_pill.clicked.connect(self._toggle_window_orbit)
+
         ctx_row.addWidget(self.ctx_host_pill)
         ctx_row.addWidget(self.ctx_project_pill)
         ctx_row.addWidget(self.ctx_branch_pill)
@@ -346,9 +356,7 @@ class TerminalSession(QWidget):
         logo_row.addStretch(1)
         hero_v.addLayout(logo_row)
 
-        friendly_name = _resolve_friendly_user_name()
-        greeting = f"What are we building, {friendly_name}?" if friendly_name else "What are we building today?"
-        self.hero_title = QLabel(greeting)
+        self.hero_title = QLabel(_resolve_hero_greeting())
         self.hero_title.setObjectName("heroTitle")
         self.hero_title.setAlignment(Qt.AlignCenter)
         hero_v.addWidget(self.hero_title)
@@ -456,8 +464,8 @@ class TerminalSession(QWidget):
     def refresh_workspace_context(self) -> None:
         cwd_path = Path(self.shell.ctx.cwd)
         folder = cwd_path.name or str(cwd_path)
-        self.ctx_project_pill.setText(f"📁 {folder}")
-        self.ctx_project_pill.setToolTip(str(cwd_path))
+        self.ctx_project_pill.setText(f"📁 {folder} ▾")
+        self.ctx_project_pill.setToolTip(f"{cwd_path}\nClick to open or switch project folder")
         branch = _fast_git_branch(cwd_path)
         if branch:
             self.ctx_branch_pill.setText(f"·  Branch  ·  {branch}")
@@ -465,6 +473,62 @@ class TerminalSession(QWidget):
         else:
             self.ctx_branch_pill.setText("")
             self.ctx_branch_pill.setVisible(False)
+
+    def switch_directory(self, target_dir: Path | str) -> bool:
+        """Switch this terminal session and live native shell directly to ``target_dir``."""
+        resolved = Path(target_dir).expanduser().resolve(strict=False)
+        if not resolved.is_dir():
+            return False
+        self.shell.ctx.cwd = resolved
+        self.path_label.setText(str(resolved))
+        self.refresh_workspace_context()
+        if self.native and not self.native.exited and not self.native.busy:
+            escaped = str(resolved).replace("'", "''")
+            self.native.submit(f"Set-Location -LiteralPath '{escaped}'")
+        self.session_changed.emit()
+        return True
+
+    def _show_host_menu(self) -> None:
+        menu = QMenu(self)
+        cwd_str = str(self.shell.ctx.cwd)
+        open_exp = menu.addAction("Open Current Folder in File Explorer")
+        copy_path = menu.addAction("Copy Current Folder Path")
+        menu.addSeparator()
+        drives_menu = menu.addMenu("Switch Drive")
+        drive_actions = {}
+        for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            drive_root = Path(f"{letter}:\\")
+            if drive_root.exists():
+                act = drives_menu.addAction(f"{letter}:\\")
+                drive_actions[act] = drive_root
+        menu.addSeparator()
+        health_act = menu.addAction("Run System Health Check (/health)")
+
+        chosen = menu.exec(self.ctx_host_pill.mapToGlobal(QPoint(0, self.ctx_host_pill.height() + 4)))
+        if chosen is None:
+            return
+        if chosen is open_exp:
+            try:
+                os.startfile(cwd_str)  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        elif chosen is copy_path:
+            QApplication.clipboard().setText(cwd_str)
+        elif chosen in drive_actions:
+            self.switch_directory(drive_actions[chosen])
+        elif chosen is health_act:
+            self._run_slash_command("/health")
+
+    def _show_project_menu(self) -> None:
+        win = self.window()
+        pos = self.ctx_project_pill.mapToGlobal(QPoint(0, self.ctx_project_pill.height() + 4))
+        if hasattr(win, "show_project_switcher_menu"):
+            win.show_project_switcher_menu(pos)
+
+    def _toggle_window_orbit(self) -> None:
+        win = self.window()
+        if hasattr(win, "toggle_orbit"):
+            win.toggle_orbit()
 
     def _on_input_text_changed(self, text: str):
         orbit_mode = is_orbit_prefix(text)

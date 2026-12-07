@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
@@ -131,6 +131,8 @@ class WorkspaceExplorer(QFrame):
 
     file_activated = Signal(str, str)  # (rel_path, abs_path)
     collapse_requested = Signal()
+    project_menu_requested = Signal(QPoint)  # global position for project switcher popup
+    open_folder_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -151,6 +153,12 @@ class WorkspaceExplorer(QFrame):
         self.files_tab_btn.setChecked(True)
         self.files_tab_btn.setCursor(Qt.PointingHandCursor)
 
+        self.add_project_btn = QPushButton("+")
+        self.add_project_btn.setObjectName("explorerIconBtn")
+        self.add_project_btn.setFixedSize(26, 26)
+        self.add_project_btn.setToolTip("Open or switch project folder (Ctrl+O)")
+        self.add_project_btn.setCursor(Qt.PointingHandCursor)
+
         self.refresh_btn = QPushButton("↻")
         self.refresh_btn.setObjectName("explorerIconBtn")
         self.refresh_btn.setFixedSize(26, 26)
@@ -170,14 +178,17 @@ class WorkspaceExplorer(QFrame):
         tab_row.setSpacing(4)
         tab_row.addWidget(self.changes_tab_btn)
         tab_row.addWidget(self.files_tab_btn)
+        tab_row.addWidget(self.add_project_btn)
         tab_row.addStretch(1)
         tab_row.addWidget(self.refresh_btn)
         tab_row.addWidget(self.close_btn)
 
-        # Workspace root header ("▾ riftshell")
-        self.project_header = QLabel("▾  workspace")
-        self.project_header.setObjectName("explorerProjectTitle")
-        self.project_header.setContentsMargins(12, 6, 10, 4)
+        # Clickable workspace root header ("▾ riftshell ▾" -> switch / open recent projects)
+        self.project_header = QPushButton("▾  workspace  ▾")
+        self.project_header.setObjectName("explorerProjectBtn")
+        self.project_header.setCursor(Qt.PointingHandCursor)
+        self.project_header.setToolTip("Click to open another folder or switch recent projects")
+        self.project_header.clicked.connect(self._emit_project_menu)
 
         # Files tree
         self.tree = QTreeWidget()
@@ -229,8 +240,13 @@ class WorkspaceExplorer(QFrame):
 
         self.files_tab_btn.clicked.connect(lambda: self.select_tab("files"))
         self.changes_tab_btn.clicked.connect(lambda: self.select_tab("changes"))
+        self.add_project_btn.clicked.connect(self.open_folder_requested.emit)
         self.refresh_btn.clicked.connect(self.refresh)
         self.close_btn.clicked.connect(self.collapse_requested.emit)
+
+    def _emit_project_menu(self) -> None:
+        pos = self.project_header.mapToGlobal(QPoint(8, self.project_header.height() + 2))
+        self.project_menu_requested.emit(pos)
 
     @property
     def root_path(self) -> Path | None:
@@ -260,8 +276,8 @@ class WorkspaceExplorer(QFrame):
             return
         self._root = resolved
         folder_name = resolved.name or str(resolved)
-        self.project_header.setText(f"▾  {folder_name}")
-        self.project_header.setToolTip(str(resolved))
+        self.project_header.setText(f"▾  {folder_name}   ·   Switch ▾")
+        self.project_header.setToolTip(f"{resolved}\nClick to open or switch project folder")
         self._populate_tree()
         self._refresh_changes()
 
