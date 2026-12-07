@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QTextCharFormat, QTextCursor, QTextOption
@@ -9,6 +10,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QProgressBar,
     QPushButton,
     QStackedWidget,
     QTextEdit,
@@ -101,10 +103,18 @@ class OrbitActivityDrawer(QFrame):
         self.body.setMaximumHeight(260)
         self.body.setVisible(False)
 
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setObjectName("orbitStepProgress")
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFixedHeight(4)
+
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
         root.addLayout(header)
+        root.addWidget(self.progress_bar)
         root.addWidget(self.body)
 
         self.activity_tab_btn.clicked.connect(lambda: self.select_tab("activity"))
@@ -121,12 +131,11 @@ class OrbitActivityDrawer(QFrame):
         self._theme = theme
         self.activity_view.setFont(font)
         self.diff_view.setFont(font)
-        bg = theme.panel if theme.panel != "transparent" else "#0E141B"
+        bg = theme.panel if theme.panel != "transparent" else "#1E2127"
         self.setStyleSheet(
             f"QFrame#orbitActivityDrawer {{"
             f"background-color: {bg};"
             f"border: 1px solid {theme.panelBorder};"
-            f"border-left: 3px solid {theme.accent};"
             f"border-radius: 10px;"
             f"}}"
         )
@@ -142,6 +151,9 @@ class OrbitActivityDrawer(QFrame):
         self.diff_tab_btn.setText("Diff (0)")
         self.phase_pill.setText("WORKING")
         self.status_label.setText(headline[:120])
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(10)
+        self.progress_bar.setVisible(True)
         self.select_tab("activity")
         self.set_expanded(True)
         self.setVisible(True)
@@ -196,9 +208,37 @@ class OrbitActivityDrawer(QFrame):
         }
         if kind in phase_map:
             self.phase_pill.setText(phase_map[kind])
+        tag_prefix = {
+            "phase": "◆  [Stage]   ",
+            "read": "›  [Read]    ",
+            "search": "⌕  [Inspect] ",
+            "think": "◈  [Model]   ",
+            "note": "•  [Note]    ",
+            "plan": "▦  [Plan]    ",
+            "step": "▶  [Step]    ",
+            "patch": "⚡ [Patch]   ",
+            "write": "✓  [Saved]   ",
+            "ok": "✓  [Ready]   ",
+            "warn": "△  [Notice]  ",
+            "error": "✕  [Issue]   ",
+            "time": "◷  [Timing]  ",
+        }.get(kind, "·  ")
         plain = text.replace("`", "").strip()
+        # Strip leading duplicate glyph if caller already prefixed one (e.g. "› main.py")
+        plain_clean = re.sub(r"^[◆›⌕◈•▦▶⚡▪✓△✕◷·]\s+", "", plain)
+        if kind == "step":
+            if m := re.search(r"Step\s+(\d+)/(\d+)", plain_clean):
+                cur_s, tot_s = int(m.group(1)), max(1, int(m.group(2)))
+                self.progress_bar.setRange(0, 100)
+                self.progress_bar.setValue(min(92, max(20, int(((cur_s - 0.5) / tot_s) * 100))))
+        elif kind == "plan":
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(100)
+        elif kind in {"explore", "read", "search", "think"} and self.progress_bar.value() < 25:
+            self.progress_bar.setValue(min(25, self.progress_bar.value() + 4))
+
         if kind != "time":
-            self.status_label.setText(plain[:120])
+            self.status_label.setText(plain_clean[:120])
 
         theme = self._theme
         color = (
@@ -209,10 +249,17 @@ class OrbitActivityDrawer(QFrame):
             else theme.textMuted if theme
             else "#CBD5E1"
         )
-        self._append_colored_line(self.activity_view, plain, color, bold=kind in {"phase", "step", "write"})
+        self._append_colored_line(
+            self.activity_view,
+            f"{tag_prefix}{plain_clean}",
+            color,
+            bold=kind in {"phase", "step", "write"},
+        )
 
     def finish_run(self, label: str = "DONE", summary: str = "") -> None:
         self.phase_pill.setText(label)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100)
         if summary:
             self.status_label.setText(summary[:120])
 

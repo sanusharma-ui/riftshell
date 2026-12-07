@@ -524,9 +524,23 @@ class OrbitPanel(QFrame):
             if not self._activity_timer.isActive():
                 self._activity_timer.start(100)
             return
-        line = f"{icon} {text}"
-        if kind in {"phase", "step"}:
-            line = f"**{icon} {text}**"
+        label_map = {
+            "phase": "**◆ Stage:**",
+            "step": "**▶ Step:**",
+            "read": "› **Reading:**",
+            "search": "⌕ **Inspecting:**",
+            "think": "◈ **Thinking:**",
+            "note": "• **Note:**",
+            "plan": "▦ **Roadmap:**",
+            "patch": "⚡ **Patch:**",
+            "write": "✓ **Saved:**",
+            "ok": "✓ **Verified:**",
+            "warn": "△ **Notice:**",
+            "error": "✕ **Issue:**",
+            "time": "◷",
+        }
+        prefix = label_map.get(kind, icon)
+        line = f"{prefix} {text}"
         self._activity_lines.append(line)
         if kind != "time":
             plain = f"{icon} {text}".replace("`", "")

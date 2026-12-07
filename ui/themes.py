@@ -130,23 +130,23 @@ THEMES: dict[str, Theme] = {
     ),
     "github-dark": Theme(
         key="github-dark",
-        display_name="GitHub Carbon",
-        aliases=("github", "github-dark", "gh-dark"),
-        bg="#0B0E14",
-        panel="#121721",
-        panelBorder="#252C38",
+        display_name="Copilot Calm Slate",
+        aliases=("github", "github-dark", "gh-dark", "copilot", "calm", "slate"),
+        bg="#181A1F",
+        panel="#1E2127",
+        panelBorder="#2D3139",
         text="#E6EDF3",
-        textMuted="#848D97",
-        accent="#58A6FF",
-        accentGlow="rgba(88, 166, 255, 0.16)",
+        textMuted="#8B949E",
+        accent="#4F8CFF",
+        accentGlow="rgba(79, 140, 255, 0.14)",
         success="#3FB950",
         danger="#F85149",
-        terminalBg="#070A0E",
-        inputBg="#181F2C",
-        buttonBg="#1E2636",
+        terminalBg="#15171C",
+        inputBg="#22252C",
+        buttonBg="#282C34",
         buttonText="#E6EDF3",
         secondary="#79C0FF",
-        selection_override="#1B3B6B",
+        selection_override="#223B66",
     ),
     "midnight-aurora": Theme(
         key="midnight-aurora",
@@ -590,18 +590,17 @@ QLabel#brand {{
 
 QLabel#heroTitle {{
     color: {TEXT_PRIMARY};
-    font-size: 28px;
+    font-size: 26px;
     font-weight: 600;
-    font-family: {mono_font};
-    letter-spacing: 3px;
+    font-family: {ui_font};
+    letter-spacing: 0px;
 }}
 
 QLabel#heroSubtitle {{
     color: {TEXT_SECONDARY};
-    font-size: 13.5px;
-    font-weight: 500;
-    font-family: {mono_font};
-    letter-spacing: 0.5px;
+    font-size: 13px;
+    font-weight: 400;
+    font-family: {ui_font};
 }}
 
 QLabel#eyebrow, QLabel#sectionTitle {{
@@ -620,12 +619,12 @@ QLabel#sessionPath {{
 }}
 
 QLabel#promptBadge {{
-    background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 1, stop: 0 rgba(139, 92, 246, 0.36), stop: 1 rgba(192, 132, 252, 0.20));
+    background-color: {theme.accentGlow};
     color: {theme.accent_alt};
-    border: 1px solid rgba(192, 132, 252, 0.40);
-    border-radius: 12px;
-    padding: 7px 11px;
-    font-size: 14px;
+    border: 1px solid {theme.panelBorder};
+    border-radius: 8px;
+    padding: 5px 9px;
+    font-size: 12.5px;
     font-family: {mono_font};
     font-weight: 700;
 }}
@@ -702,14 +701,18 @@ QLabel#approvalDetail {{
 
 QFrame#commandInputShell {{
     background-color: transparent;
-    border: 1px solid rgba(255, 255, 255, 0.03);
-    border-radius: 16px;
+    border: none;
+    border-radius: 8px;
 }}
 
 QFrame#commandDock {{
-    {dock_bg_css}
-    border: 1px solid rgba(255, 255, 255, 0.02);
-    border-radius: 24px;
+    background-color: {input_fill};
+    border: 1px solid {theme.panelBorder};
+    border-radius: 10px;
+}}
+
+QFrame#commandDock[orbitActive="true"] {{
+    border: 1px solid {theme.accent};
 }}
 
 QTextEdit {{
@@ -1149,5 +1152,126 @@ QToolTip {{
     border-radius: 8px;
     padding: 6px 10px;
     font-size: 9pt;
+}}
+
+QFrame#contextStripBar {{
+    background-color: {panel_fill};
+    border: 1px solid {theme.panelBorder};
+    border-bottom: none;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+}}
+
+QLabel#contextMetaPill {{
+    color: {theme.textMuted};
+    font-size: 11.5px;
+    font-family: {ui_font};
+    padding: 2px 6px;
+}}
+
+QFrame#heroTipCard {{
+    background-color: {panel_fill};
+    border: 1px solid {theme.panelBorder};
+    border-radius: 8px;
+}}
+
+QLabel#heroTipLabel {{
+    color: {theme.textMuted};
+    font-size: 12px;
+    font-family: {ui_font};
+}}
+
+QFrame#workspaceExplorer {{
+    background-color: {panel_fill};
+    border-left: 1px solid {theme.panelBorder};
+}}
+
+QFrame#explorerHeaderBar {{
+    background-color: {panel_fill};
+    border-bottom: 1px solid {theme.panelBorder};
+}}
+
+QPushButton#explorerTabBtn {{
+    background-color: transparent;
+    color: {theme.textMuted};
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+QPushButton#explorerTabBtn:hover {{
+    color: {theme.text};
+    background-color: {input_fill};
+}}
+
+QPushButton#explorerTabBtn:checked {{
+    color: {theme.text};
+    background-color: {input_fill};
+    border: 1px solid {theme.panelBorder};
+    font-weight: 600;
+}}
+
+QPushButton#explorerIconBtn {{
+    background-color: transparent;
+    color: {theme.textMuted};
+    border: none;
+    border-radius: 5px;
+    padding: 2px;
+    font-size: 12px;
+}}
+
+QPushButton#explorerIconBtn:hover {{
+    color: {theme.text};
+    background-color: {input_fill};
+}}
+
+QLabel#explorerProjectTitle {{
+    color: {theme.text};
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+QTreeWidget#workspaceFileTree {{
+    background-color: transparent;
+    border: none;
+    outline: none;
+    padding: 2px 4px;
+    font-size: 12.5px;
+}}
+
+QTreeWidget#workspaceFileTree::item {{
+    padding: 4px 6px;
+    border-radius: 5px;
+}}
+
+QTreeWidget#workspaceFileTree::item:hover {{
+    background-color: {input_fill};
+}}
+
+QTreeWidget#workspaceFileTree::item:selected {{
+    background-color: {theme.selection};
+    color: {theme.text};
+}}
+
+QListWidget#workspaceChangesList {{
+    background-color: transparent;
+    border: none;
+    padding: 4px 8px;
+    font-size: 12px;
+}}
+
+QProgressBar#orbitStepProgress {{
+    background-color: {input_fill};
+    border: none;
+    border-radius: 2px;
+    max-height: 4px;
+    min-height: 4px;
+}}
+
+QProgressBar#orbitStepProgress::chunk {{
+    background-color: {theme.accent};
+    border-radius: 2px;
 }}
 """

@@ -113,35 +113,22 @@ def _make_vector_icon(kind: str, color_hex: str = "#9A8FB2", accent_hex: str = "
                 QPointF(5.0, 10.0 + dy),
             ])
             p.drawPolygon(poly)
+    elif kind == "files":
+        p.drawRoundedRect(QRectF(4.0, 6.5, 16.0, 12.0), 2.0, 2.0)
+        path = QPainterPath()
+        path.moveTo(4.5, 6.5)
+        path.lineTo(4.5, 5.0)
+        path.lineTo(9.8, 5.0)
+        path.lineTo(11.4, 6.5)
+        p.drawPath(path)
 
     p.end()
     return QIcon(pix)
 
 
 def _paint_hud_brackets(widget: QWidget):
-    """Paint subtle, refined sci-fi telemetry corner accents on HUD surfaces."""
-    window = widget.window()
-    theme = getattr(window, "theme", None)
-    if not theme:
-        return
-    color = QColor(theme.accent)
-    color.setAlpha(135)
-
-    painter = QPainter(widget)
-    painter.setRenderHint(QPainter.Antialiasing, False)
-    pen = QPen(color, 1.2)
-    painter.setPen(pen)
-    r = widget.rect()
-    s = 7
-    painter.drawLine(r.left() + 1, r.top() + 1, r.left() + 1 + s, r.top() + 1)
-    painter.drawLine(r.left() + 1, r.top() + 1, r.left() + 1, r.top() + 1 + s)
-    painter.drawLine(r.right() - 1, r.top() + 1, r.right() - 1 - s, r.top() + 1)
-    painter.drawLine(r.right() - 1, r.top() + 1, r.right() - 1, r.top() + 1 + s)
-    painter.drawLine(r.left() + 1, r.bottom() - 1, r.left() + 1 + s, r.bottom() - 1)
-    painter.drawLine(r.left() + 1, r.bottom() - 1, r.left() + 1, r.bottom() - 1 - s)
-    painter.drawLine(r.right() - 1, r.bottom() - 1, r.right() - 1 - s, r.bottom() - 1)
-    painter.drawLine(r.right() - 1, r.bottom() - 1, r.right() - 1, r.bottom() - 1 - s)
-    painter.end()
+    """Calm Agentic UI: omit harsh sci-fi corner crosshairs in favor of clean hairline borders."""
+    return
 
 
 class HUDFrame(QFrame):

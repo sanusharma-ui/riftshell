@@ -90,6 +90,7 @@ from ui.widgets import (
     _paint_hud_brackets,
     animate_dialog_flip_open,
 )
+from ui.workspace_explorer import WorkspaceExplorer
 from update_ui import UpdateController
 from version import __version__
 
@@ -111,6 +112,7 @@ class MainWindow(QMainWindow):
         self._pending_approval_state: tuple[bool, str, str] = (False, "", "")
         self._left_collapsed = True
         self._right_collapsed = True
+        self._explorer_collapsed = False
         self.setWindowTitle(f"RiftShell v{__version__} — Developer Workspace")
         icon_path = Path(__file__).resolve().parent.parent / "assets" / "icon.ico"
         if icon_path.exists():
@@ -177,11 +179,14 @@ class MainWindow(QMainWindow):
         }
 
     def _stored_theme_key(self) -> str:
-        stored = self.settings.value("appearance/theme", "ember-grove", type=str)
+        if not self.settings.value("appearance/calm_ui_v2", False, type=bool):
+            self.settings.setValue("appearance/calm_ui_v2", True)
+            self.settings.setValue("appearance/theme", "github-dark")
+        stored = self.settings.value("appearance/theme", "github-dark", type=str)
         try:
             return get_theme(stored).key
         except KeyError:
-            return "ember-grove"
+            return "github-dark"
 
     def _telegram_token_saved(self) -> bool:
         try:
@@ -214,6 +219,13 @@ class MainWindow(QMainWindow):
         self.tabs.currentChanged.connect(self._refresh_workspace)
         self.tabs.tabCloseRequested.connect(self.close_session_at)
         root.addWidget(self.tabs)
+
+        self.file_explorer = WorkspaceExplorer(self)
+        self.file_explorer.setMinimumWidth(235)
+        self.file_explorer.setMaximumWidth(340)
+        self.file_explorer.file_activated.connect(self._on_explorer_file_activated)
+        self.file_explorer.collapse_requested.connect(lambda: self.set_explorer_collapsed(True))
+        root.addWidget(self.file_explorer)
 
         self.right_panel_stack = QStackedWidget()
         self.right_rail = self._build_right_rail()
@@ -336,6 +348,17 @@ class MainWindow(QMainWindow):
         self.rail_orbit_btn.clicked.connect(self._open_orbit_from_rail)
         layout.addWidget(self.rail_orbit_btn, 0, Qt.AlignHCenter)
 
+        self.rail_files_btn = QToolButton()
+        self.rail_files_btn.setObjectName("railCardBtn")
+        self.rail_files_btn.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+        self.rail_files_btn.setText("Files")
+        self.rail_files_btn.setIconSize(QSize(23, 23))
+        self.rail_files_btn.setFixedSize(54, 60)
+        self.rail_files_btn.setToolTip("Toggle Project Files & Changes (Ctrl+B)")
+        self.rail_files_btn.setCursor(Qt.PointingHandCursor)
+        self.rail_files_btn.clicked.connect(self.toggle_file_explorer)
+        layout.addWidget(self.rail_files_btn, 0, Qt.AlignHCenter)
+
         self.rail_modes_btn = QToolButton()
         self.rail_modes_btn.setObjectName("railCardBtn")
         self.rail_modes_btn.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
@@ -369,6 +392,8 @@ class MainWindow(QMainWindow):
             btn.setIcon(_make_vector_icon(kind, muted, accent, 22))
         if hasattr(self, "rail_orbit_btn"):
             self.rail_orbit_btn.setIcon(_make_vector_icon("orbit", muted, accent, 25))
+        if hasattr(self, "rail_files_btn"):
+            self.rail_files_btn.setIcon(_make_vector_icon("files", muted, accent, 23))
         if hasattr(self, "rail_modes_btn"):
             self.rail_modes_btn.setIcon(_make_vector_icon("modes", muted, accent, 23))
 
@@ -402,14 +427,41 @@ class MainWindow(QMainWindow):
             self.right_panel_stack.setMaximumWidth(490)
         self._sync_splitter_sizes()
 
+    def set_explorer_collapsed(self, collapsed: bool):
+        self._explorer_collapsed = bool(collapsed)
+        if hasattr(self, "file_explorer"):
+            self.file_explorer.setVisible(not self._explorer_collapsed)
+        self._sync_splitter_sizes()
+
+    def toggle_file_explorer(self):
+        self.set_explorer_collapsed(not self._explorer_collapsed)
+
+    def _on_explorer_file_activated(self, rel_path: str, _abs_path: str):
+        session = self.current_session()
+        if session is None:
+            return
+        current = session.input.text()
+        if not current.strip():
+            session.input.setText(f"@orbit {rel_path} ")
+        elif current.endswith(" "):
+            session.input.setText(f"{current}{rel_path} ")
+        else:
+            session.input.setText(f"{current} {rel_path} ")
+        session.input.setCursorPosition(len(session.input.text()))
+        session.input.setFocus()
+
     def _sync_splitter_sizes(self):
         if not hasattr(self, "root_splitter"):
             return
         total = max(1080, self.width())
         left_w = 78 if self._left_collapsed else 265
+        explorer_w = 0 if getattr(self, "_explorer_collapsed", False) else 255
         right_w = 84 if self._right_collapsed else 355
-        center_w = max(500, total - left_w - right_w)
-        self.root_splitter.setSizes([left_w, center_w, right_w])
+        center_w = max(460, total - left_w - explorer_w - right_w)
+        if hasattr(self, "file_explorer"):
+            self.root_splitter.setSizes([left_w, center_w, explorer_w, right_w])
+        else:
+            self.root_splitter.setSizes([left_w, center_w, right_w])
 
     def _build_sidebar(self) -> QWidget:
         wrapper = QWidget()
@@ -528,6 +580,7 @@ class MainWindow(QMainWindow):
 
     def _install_shortcuts(self):
         QShortcut(QKeySequence("Ctrl+K"), self, activated=self.open_palette)
+        QShortcut(QKeySequence("Ctrl+B"), self, activated=self.toggle_file_explorer)
         QShortcut(QKeySequence("Ctrl+Shift+T"), self, activated=self.new_session)
         QShortcut(QKeySequence("Ctrl+,"), self, activated=self.open_settings)
         QShortcut(QKeySequence("Ctrl+L"), self, activated=lambda: self.current_session() and self.current_session().clear_console())
@@ -646,7 +699,12 @@ class MainWindow(QMainWindow):
             if hasattr(self, "title_bar"):
                 current_cwd = str(session.shell.ctx.cwd)
                 folder_name = Path(current_cwd).name or current_cwd
-                self.title_bar.set_workspace_text(f"•   WORKSPACE   //   {folder_name}")
+                self.title_bar.set_workspace_text(f"📁  {folder_name}")
+            if hasattr(session, "refresh_workspace_context"):
+                session.refresh_workspace_context()
+            if hasattr(self, "file_explorer"):
+                self.file_explorer.apply_theme(self.theme)
+                self.file_explorer.set_root(session.shell.ctx.cwd)
             plugins = session.shell.ctx.plugins
             loaded = len(plugins.loaded) if plugins else 0
             failed = len(plugins.failed) if plugins else 0
@@ -952,6 +1010,9 @@ class MainWindow(QMainWindow):
 
     def _show_orbit_activity(self, session, kind: str, text: str):
         """Route live Orbit instructions and +/- code diffs into the main-screen collapsible drawer."""
+        if kind in {"write", "diff", "done_run"} and hasattr(self, "file_explorer"):
+            if session is self.current_session():
+                self.file_explorer.set_root(session.shell.ctx.cwd, force=True)
         if self.tabs.indexOf(session) < 0:
             return
         if hasattr(session, "_settle_to_bottom"):
