@@ -30,7 +30,7 @@ See the desktop workspace in a **1 minute 39 second working demo** before diving
 
 
 
-https://github.com/user-attachments/assets/2fa371f0-72e9-4bdb-9210-5bac7b2f9ccb
+
 
 
 
