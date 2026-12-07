@@ -270,5 +270,5 @@ def test_screenshot_regression_routing_approval_and_ollama_native_tools() -> Non
     url, sent_body = captured[0]
     assert url.endswith("/api/chat")
     assert len(sent_body["tools"]) == 2
-    assert sent_body["options"]["num_predict"] == 2048 + 4096
+    assert sent_body["options"]["num_predict"] == 2048 + 8192
 

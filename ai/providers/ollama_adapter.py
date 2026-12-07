@@ -254,7 +254,7 @@ def call_ollama(
                     think_chars += len(think_piece)
                     if on_progress and total_chars == 0 and (monotonic() - last_tick) >= 0.35:
                         last_tick = monotonic()
-                        on_progress(f"Reasoning on Ollama ({think_chars} chars)…")
+                        on_progress(f"Thinking internally (~{max(1, think_chars // 4):,} tokens)…")
                 piece = (
                     str(msg_part.get("content", ""))
                     if isinstance(msg_part, dict) and "response" not in obj
@@ -265,7 +265,7 @@ def call_ollama(
                     total_chars += len(piece)
                     if on_progress and (monotonic() - last_tick) >= 0.35:
                         last_tick = monotonic()
-                        on_progress(f"Receiving from Ollama ({total_chars} chars)…")
+                        on_progress(f"Writing output ({total_chars:,} chars)…")
                 tc = msg_part.get("tool_calls") if isinstance(msg_part, dict) else obj.get("tool_calls")
                 if isinstance(tc, list):
                     tool_calls_acc.extend(tc)
@@ -287,10 +287,10 @@ def call_ollama(
     tool_key = f"{clean_base}::{model}"
 
     def _effective_num_predict(include_think: bool) -> int:
-        # Reasoning models (e.g. qwen3:14b) count <think> tokens inside num_predict; reserve +4096 headroom
-        # when thinking is explicitly enabled so internal reasoning never starves the actual code/JSON reply.
+        # Reasoning models (e.g. qwen3:14b) count <think> tokens inside num_predict; reserve +8192 headroom
+        # when thinking is explicitly enabled so internal reasoning (often 4k-6k tokens) never truncates code/JSON.
         if include_think and resolved_think is True and clean_base not in _THINK_UNSUPPORTED:
-            return min(20_480, max_output_tokens + 4_096)
+            return min(24_576, max_output_tokens + 8_192)
         return max_output_tokens
 
     def _desired_num_ctx(include_think: bool = True) -> int | None:
@@ -302,7 +302,7 @@ def call_ollama(
                     return min(CONTEXT_256K, parsed)
             except ValueError:
                 pass
-        think_headroom = 4096 if (include_think and resolved_think is True and clean_base not in _THINK_UNSUPPORTED) else 0
+        think_headroom = 8192 if (include_think and resolved_think is True and clean_base not in _THINK_UNSUPPORTED) else 0
         # Cap output-headroom inside KV sizing so High/Agentic modes don't thrash T4 VRAM on short turns.
         needed = estimated_tokens(prompt) + min(max_output_tokens, 4096) + think_headroom + 512
         if needed > 4096:
