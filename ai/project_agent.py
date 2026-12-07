@@ -95,7 +95,10 @@ _STRONG_WORKSPACE_NOUN_RE = re.compile(
 )
 _CONTEXTUAL_CODE_NOUN_RE = re.compile(
     r"\b(?:code|module|function|class|method|script|app|application|feature|bug|component|"
-    r"api|endpoint|tests?|ui|backend|frontend|logic|implementation|architecture)\b",
+    r"api|endpoint|tests?|ui|ux|backend|frontend|logic|implementation|architecture|"
+    r"website|webpage|web\s*app|page|site|html|css|scss|js|ts|styles?|styling|theme|layout|"
+    r"design|buttons?|animations?|navbar|sidebar|header|footer|modal|dialog|forms?|cards?|"
+    r"dashboard|screen|view|widgets?|chat|task|changes?)\b",
     re.IGNORECASE,
 )
 _WORKSPACE_SCOPE_RE = re.compile(

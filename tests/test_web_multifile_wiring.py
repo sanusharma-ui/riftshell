@@ -205,3 +205,70 @@ def test_multifile_web_step_catches_disconnected_html_css_and_repairs_all_three(
     assert 'src="ui.js"' in (root / "src" / "index.html").read_text(encoding="utf-8")
     assert ".chat-bubble" in (root / "src" / "styles.css").read_text(encoding="utf-8")
     assert not (root / "relative").exists()
+
+
+def test_screenshot_regression_routing_approval_and_ollama_native_tools() -> None:
+    import json
+
+    from ai.project_agent import classify_task
+    from ai.providers.ollama_adapter import call_ollama
+    from ai.workspace_tools import CORE_TOOL_SPECS
+    from ui.input_router import pending_action_reply
+
+    # 1. User typing "okay implement my task" approves the pending roadmap instead of discarding it
+    assert pending_action_reply("okay implement my task") == "approve"
+    assert pending_action_reply("yes build it") == "approve"
+    assert pending_action_reply("task implement karo") == "approve"
+
+    # 2. Natural UI/website prompts without filenames route directly to ProjectAgent ("change")
+    assert classify_task("make the website responsive, add animations, red colors and beautiful buttons") == "change"
+    assert classify_task("mere webpage ka design aur buttons improve karo") == "change"
+
+    # 3. Ollama adapter sends native tools via /api/chat (like Groq) and adds +4096 thinking headroom when think=True
+    captured: list[tuple[str, dict]] = []
+
+    class _Resp:
+        def __init__(self, payload: dict):
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def read(self):
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=30):
+        body = json.loads(req.data.decode("utf-8"))
+        captured.append((req.full_url, body))
+        return _Resp({
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "read_file", "arguments": {"path": "src/index.html"}}}
+                ],
+            },
+            "done": True,
+        })
+
+    turn = call_ollama(
+        base_url="https://colab.ngrok-free.dev",
+        model="qwen3:14b",
+        timeout=30,
+        prompt="Read index.html",
+        conversation=False,
+        max_output_tokens=2048,
+        tools=CORE_TOOL_SPECS[:2],
+        think=True,
+        urlopen=fake_urlopen,
+    )
+    assert turn.has_tool_calls
+    assert turn.tool_calls[0].name == "read_file"
+    url, sent_body = captured[0]
+    assert url.endswith("/api/chat")
+    assert len(sent_body["tools"]) == 2
+    assert sent_body["options"]["num_predict"] == 2048 + 4096
+
