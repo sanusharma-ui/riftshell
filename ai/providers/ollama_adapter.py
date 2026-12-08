@@ -16,7 +16,13 @@ from time import monotonic
 from typing import Any
 
 from ai.modes import CONTEXT_256K, OutputBudgetError, estimated_tokens
-from ai.providers.base import ProviderTurnResult, ToolCall, ToolSpec
+from ai.providers.base import (
+    ProviderTurnResult,
+    ToolCall,
+    ToolSpec,
+    format_ollama_chat_messages,
+    format_openai_messages,
+)
 
 _REASONING_TAGS_RE = re.compile(r"<(?:think|thought)>.*?</(?:think|thought)>", re.DOTALL | re.IGNORECASE)
 _NATIVE_TOOL_MODEL_RE = re.compile(
@@ -89,6 +95,7 @@ def call_ollama(
     conversation: bool = False,
     max_output_tokens: int = 700,
     tools: tuple[ToolSpec, ...] = (),
+    messages: list[dict[str, Any]] | None = None,
     output_budget_message: str = "",
     urlopen: Callable[..., Any] = urllib.request.urlopen,
     think: bool | None = None,
@@ -308,7 +315,12 @@ def call_ollama(
                 pass
         think_headroom = 8192 if (include_think and resolved_think is True and clean_base not in _THINK_UNSUPPORTED) else 0
         # Cap output-headroom inside KV sizing so High/Agentic modes don't thrash T4 VRAM on short turns.
-        needed = estimated_tokens(prompt) + min(max_output_tokens, 4096) + think_headroom + 512
+        input_tokens = (
+            max(estimated_tokens(prompt), estimated_tokens(json.dumps(messages, ensure_ascii=False)))
+            if messages
+            else estimated_tokens(prompt)
+        )
+        needed = input_tokens + min(max_output_tokens, 4096) + think_headroom + 512
         if needed > 4096:
             return _bucket_num_ctx(needed)
         return None
@@ -351,7 +363,7 @@ def call_ollama(
                 options["num_ctx"] = num_ctx
         body: dict[str, Any] = {
             "model": model,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": format_ollama_chat_messages(messages, prompt),
             "tools": [spec.to_openai_tool() for spec in tools],
             "stream": False,
             "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "15m"),
@@ -400,7 +412,7 @@ def call_ollama(
     def _call_openai_compat() -> ProviderTurnResult:
         compat_body: dict[str, Any] = {
             "model": model,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": format_openai_messages(messages, prompt, default_role="user"),
             "temperature": 0.1,
             "max_tokens": max_output_tokens,
         }

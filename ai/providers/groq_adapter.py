@@ -7,7 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ai.modes import OutputBudgetError
-from ai.providers.base import ProviderTurnResult, ToolCall, ToolSpec
+from ai.providers.base import ProviderTurnResult, ToolCall, ToolSpec, format_openai_messages
 
 
 def create_groq_client(api_key: str, timeout: int) -> Any:
@@ -26,6 +26,7 @@ def call_groq(
     max_output_tokens: int = 700,
     compact_prompt: bool = True,
     tools: tuple[ToolSpec, ...] = (),
+    messages: list[dict[str, Any]] | None = None,
     record_headers: Callable[[Any], None] | None = None,
     output_budget_message: str = "",
     setup_error: str = "",
@@ -48,7 +49,7 @@ def call_groq(
         )
 
     kwargs: dict[str, Any] = {
-        "messages": [{"role": "system", "content": prompt}],
+        "messages": format_openai_messages(messages, prompt, default_role="system"),
         "model": model,
         "temperature": 0.1,
         "extra_body": extra_body,

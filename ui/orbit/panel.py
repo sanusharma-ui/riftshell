@@ -665,18 +665,46 @@ class OrbitPanel(QFrame):
             except Exception:
                 pass
 
+    @staticmethod
+    def _uses_explicit_roadmap_pipeline(objective: str, planner: object) -> bool:
+        """Route explicit `/plan` / `/build` / `/hybrid` (or custom non-AgentPlanner test doubles) to ProjectAgent;
+        all everyday `@orbit` requests run through the single unified native tool loop."""
+        low = (objective or "").strip().lower()
+        if low.startswith(
+            (
+                "/plan ",
+                "plan: ",
+                "/roadmap ",
+                "/build ",
+                "build: ",
+                "/hybrid ",
+                "hybrid: ",
+                "/hybrid-build ",
+                "hybrid-build: ",
+                "/code ",
+                "/ask ",
+            )
+        ):
+            return True
+        if os.getenv("AI_LEGACY_ROADMAP_AGENT", "").strip().lower() in {"1", "true", "yes", "on"}:
+            return True
+        if planner is not None and not hasattr(planner, "_request_model_action"):
+            return True
+        return False
+
     def _start_planning(self, execute: bool = False):
         if not execute and self.task and self.task_session:
             agent_kind = classify_task(self.task.objective)
             if agent_kind is not None:
                 planner = self._ensure_planner(self.task_session)
-                self._start_project_agent(
-                    self.task_session,
-                    planner,
-                    strip_task_prefix(self.task.objective),
-                    agent_kind,
-                )
-                return
+                if self._uses_explicit_roadmap_pipeline(self.task.objective, planner):
+                    self._start_project_agent(
+                        self.task_session,
+                        planner,
+                        strip_task_prefix(self.task.objective),
+                        agent_kind,
+                    )
+                    return
         self.status.setText("Thinking with conversation and workspace context…")
         self._set_pending_approval(False)
         self._set_thinking(True)
@@ -691,9 +719,21 @@ class OrbitPanel(QFrame):
         self.worker.planned.connect(self._show_plan)
         self.worker.failed.connect(self._show_failure)
         self.worker.progress.connect(self._show_provider_progress)
+        self.worker.activity.connect(self._on_worker_activity)
         worker = self.worker
         worker.finished.connect(lambda: self._planning_finished(worker))
         self.worker.start()
+
+    def _on_worker_activity(self, kind: str, text: str):
+        if self.sender() is not self.worker or not self.task or self.task.stopped:
+            return
+        icon = _ACTIVITY_ICONS.get(kind, "·")
+        plain = f"{icon} {text}".replace("`", "")
+        self.status.setText(plain[:180])
+        self.stream_status.emit(plain[:140])
+        session = self.task_session or self.session_provider()
+        if session is not None:
+            self.activity_posted.emit(session, kind, f"{icon} {text}")
 
     def _show_provider_progress(self, message):
         if self.sender() is self.worker and self.task and not self.task.stopped:

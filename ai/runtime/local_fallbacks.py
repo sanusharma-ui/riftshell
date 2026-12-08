@@ -137,10 +137,11 @@ class LocalFallbackMixin:
         _CODE_PREPS = r"(?:in(?:to|side)?|to|for|at|me(?:in)?|ke\s+andar)"
 
         if mentioned_files and not analysis_intent and re.search(rf"\b{_CODE_WRITE_VERBS}\b", normalized):
-            target = mentioned_files[0]
+            targets = list(dict.fromkeys(mentioned_files))
+            joined = ", ".join(targets)
             return self._inspect(
-                [target],
-                f"Write/generate code for {target} as requested: {text}",
+                targets,
+                f"Write/generate code for {joined} as requested: {text}",
                 "I will inspect the target and prepare the code changes for your review.",
             )
 
@@ -164,14 +165,15 @@ class LocalFallbackMixin:
             flags=re.IGNORECASE,
         )
         if code_write_match:
-            target = (
-                mentioned_files[0]
+            targets = (
+                list(dict.fromkeys(mentioned_files))
                 if mentioned_files
-                else code_write_match.group(1).strip().strip("'\"")
+                else [code_write_match.group(1).strip().strip("'\"")]
             )
+            joined = ", ".join(targets)
             return self._inspect(
-                [target],
-                f"Write/generate code for {target} as requested: {text}",
+                targets,
+                f"Write/generate code for {joined} as requested: {text}",
                 "I will inspect the target and prepare the code changes for your review.",
             )
 
@@ -329,17 +331,26 @@ class LocalFallbackMixin:
 
         if match := re.match(r"read\s+(?:the\s+)?(?:contents?\s+of\s+)?(?:file\s+)?(.+)$", text, flags=re.IGNORECASE):
             target = match.group(1).strip()
-            if re.search(r"\breadme\b", target, flags=re.IGNORECASE) and not re.search(r"\breadme\.[a-z0-9]+\b", target, flags=re.IGNORECASE):
-                target = "README.md"
-            incomplete_targets = {"files", "folders", "directory", "current directory", "current folder", "first lines", "last lines"}
-            if re.fullmatch(r"(?:the\s+)?(?:first|last)\s+\d+\s+lines?", target, flags=re.IGNORECASE):
-                return AgentAction(action="respond", message="Please tell me which file you would like me to inspect.")
-            if target and target.lower() not in incomplete_targets:
-                return self._inspect(
-                    [target],
-                    f"Read and explain {target}",
-                    "I will read the file privately and explain it here.",
+            is_compound_action = bool(
+                self._model_routing_enabled()
+                and re.search(
+                    r"\s+\b(?:and|then|aur|phir)\s+(?:also\s+)?(?:run|execute|test|check|fix|update|edit|write|verify|delete|commit|push|chala\w*|kar\w*)\b",
+                    target,
+                    flags=re.IGNORECASE,
                 )
+            )
+            if not is_compound_action:
+                if re.search(r"\breadme\b", target, flags=re.IGNORECASE) and not re.search(r"\breadme\.[a-z0-9]+\b", target, flags=re.IGNORECASE):
+                    target = "README.md"
+                incomplete_targets = {"files", "folders", "directory", "current directory", "current folder", "first lines", "last lines"}
+                if re.fullmatch(r"(?:the\s+)?(?:first|last)\s+\d+\s+lines?", target, flags=re.IGNORECASE):
+                    return AgentAction(action="respond", message="Please tell me which file you would like me to inspect.")
+                if target and target.lower() not in incomplete_targets:
+                    return self._inspect(
+                        [target],
+                        f"Read and explain {target}",
+                        "I will read the file privately and explain it here.",
+                    )
 
         if match := re.match(r"(?:show|display)\s+(?:the\s+)?(?:contents?\s+of|file)\s+(.+)$", text, flags=re.IGNORECASE):
             target = match.group(1).strip()

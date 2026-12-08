@@ -18,6 +18,7 @@ class OrbitWorker(QThread):
     planned = Signal(object)
     failed = Signal(str)
     progress = Signal(str)
+    activity = Signal(str, str)
 
     def __init__(self, shell: Shell, prompt: str, parent=None, task=None, execute: bool = False, planner=None):
         super().__init__(parent)
@@ -26,6 +27,10 @@ class OrbitWorker(QThread):
         self.task = task
         self.execute = execute
         self.planner = planner
+
+    def _run_safe_shell(self, cmd: str) -> tuple[bool, str]:
+        res = self.shell.execute_line(cmd)
+        return bool(getattr(res, "success", False)), str(getattr(res, "output", "") or "")
 
     def run(self):
         started = perf_counter()
@@ -53,6 +58,9 @@ class OrbitWorker(QThread):
                     self.task.max_steps = planner.mode.max_steps
                 self.task.planner = planner
             planner.progress = self.progress.emit
+            planner.activity_callback = self.activity.emit
+            if isinstance(self.shell, Shell):
+                planner.safe_shell_runner = self._run_safe_shell
             action = (
                 planner.continue_task(self.prompt, self.task.observations)
                 if self.task and self.task.observations

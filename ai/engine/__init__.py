@@ -1,7 +1,11 @@
 """ai/engine - Universal Claude-Code-grade coding engine primitives for RiftShell Orbit."""
 from __future__ import annotations
 
-from ai.engine.diagnostics import ALLOWED_DIAGNOSTIC_CHECKS, run_diagnostic_check
+from ai.engine.diagnostics import (
+    ALLOWED_DIAGNOSTIC_CHECKS,
+    run_diagnostic_check,
+    run_safe_workspace_command,
+)
 from ai.engine.diff_review import review_working_changes
 from ai.engine.git_context import capture_git_context
 from ai.engine.hybrid_router import is_hybrid_env_enabled, select_phase_providers
@@ -29,6 +33,7 @@ __all__ = [
     "resolve_model_profile",
     "review_working_changes",
     "run_diagnostic_check",
+    "run_safe_workspace_command",
     "select_phase_providers",
     "verify_changes",
 ]

@@ -44,6 +44,7 @@ def call_gemini(
     conversation: bool = False,
     max_output_tokens: int = 700,
     tools: tuple[ToolSpec, ...] = (),
+    messages: list[dict[str, Any]] | None = None,
     output_budget_message: str = "",
     setup_error: str = "",
 ) -> ProviderTurnResult:

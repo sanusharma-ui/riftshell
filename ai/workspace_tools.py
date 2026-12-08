@@ -10,7 +10,9 @@ Provides schema-validated, workspace-bounded tools:
 from __future__ import annotations
 
 import fnmatch
+import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -34,7 +36,16 @@ SENSITIVE_FILENAMES: frozenset[str] = frozenset(
 )
 
 READ_ONLY_TOOLS: frozenset[str] = frozenset(
-    {"read_file", "read_symbol", "find_symbol", "repo_map", "list_dir", "search_code", "check_health"}
+    {
+        "read_file",
+        "read_symbol",
+        "find_symbol",
+        "repo_map",
+        "list_dir",
+        "search_code",
+        "run_diagnostic",
+        "check_health",
+    }
 )
 
 EFFECT_TOOLS: frozenset[str] = frozenset(
@@ -186,6 +197,28 @@ CORE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         },
     ),
     ToolSpec(
+        name="run_diagnostic",
+        description=(
+            "Run a fast, whitelisted workspace diagnostic (`tests`, `lint`, `git_diff`, or `git_status`) "
+            "directly inside the agent loop without interrupting the user."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "check": {
+                    "type": "string",
+                    "enum": ["tests", "lint", "git_diff", "git_status"],
+                    "description": "Diagnostic check to execute.",
+                },
+                "target": {
+                    "type": "string",
+                    "description": "Optional relative file or test path to narrow the check.",
+                },
+            },
+            "required": ["check"],
+        },
+    ),
+    ToolSpec(
         name="check_health",
         description="Run RiftShell's built-in system, ConPTY, provider, disk, and security health diagnostics.",
         parameters={
@@ -256,6 +289,10 @@ class WorkspaceToolExecutor:
         native_shell_enabled: bool = True,
         taint: TaintTracker | None = None,
         max_file_chars: int = 16_000,
+        in_loop_shell: bool = False,
+        shell_runner: Callable[[str], tuple[bool, str]] | None = None,
+        activity_callback: Callable[[str, str], None] | None = None,
+        initial_staged_files: dict[Path, str] | None = None,
     ) -> None:
         self.workspace_root = workspace_root.resolve(strict=False)
         self.current_dir = current_dir.resolve(strict=False)
@@ -264,8 +301,86 @@ class WorkspaceToolExecutor:
         self.native_shell_enabled = native_shell_enabled
         self.taint = taint
         self.max_file_chars = max_file_chars
+        self.in_loop_shell = in_loop_shell
+        self.shell_runner = shell_runner
+        self.activity_callback = activity_callback
         self.staged_files: dict[Path, str] = {}
+        self.original_files: dict[Path, str | None] = {}
         self._repo_index = None
+        if initial_staged_files:
+            for path, content in initial_staged_files.items():
+                self._stage_file(Path(path).resolve(strict=False), content)
+
+    def _emit(self, kind: str, text: str) -> None:
+        if self.activity_callback is not None:
+            try:
+                self.activity_callback(kind, text)
+            except Exception:
+                pass
+
+    def _rel_display(self, target: Path) -> str:
+        try:
+            return target.resolve(strict=False).relative_to(self.workspace_root).as_posix()
+        except ValueError:
+            return str(target)
+
+    def _stage_file(self, target: Path, content: str) -> None:
+        resolved = target.resolve(strict=False)
+        if resolved not in self.original_files:
+            if resolved.exists() and resolved.is_file():
+                try:
+                    self.original_files[resolved] = resolved.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    self.original_files[resolved] = ""
+            else:
+                self.original_files[resolved] = None
+        self.staged_files[resolved] = content
+
+    def validate_staged_changes(self) -> tuple[list[str], list[str]]:
+        """Run deterministic syntax + AST/cross-file contract checks on ``staged_files``.
+
+        Returns ``(syntax_errors, contract_warnings)``.
+        """
+        if not self.staged_files:
+            return [], []
+        from ai.engine.diff_review import review_working_changes
+        from ai.engine.verifier import validate_css_structure, validate_html_structure
+
+        syntax_errors: list[str] = []
+        working_rel: dict[str, str] = {}
+        originals_rel: dict[str, str | None] = {}
+
+        for target, content in self.staged_files.items():
+            rel = self._rel_display(target)
+            working_rel[rel] = content
+            originals_rel[rel] = self.original_files.get(target)
+            ext = target.suffix.lower()
+            if ext in {".py", ".pyw"}:
+                try:
+                    compile(content, rel, "exec")
+                except SyntaxError as exc:
+                    syntax_errors.append(f"{rel}:{exc.lineno}: SyntaxError: {exc.msg}")
+            elif ext == ".json":
+                try:
+                    json.loads(content)
+                except ValueError as exc:
+                    syntax_errors.append(f"{rel}: Invalid JSON: {exc}")
+            elif ext in {".css", ".scss"}:
+                if err := validate_css_structure(rel, content):
+                    syntax_errors.append(err)
+            elif ext in {".html", ".htm"}:
+                if err := validate_html_structure(rel, content):
+                    syntax_errors.append(err)
+
+        if syntax_errors:
+            return syntax_errors, []
+
+        contract_warnings = review_working_changes(
+            working_rel,
+            originals_rel,
+            self._get_repo_index(),
+        )
+        return [], contract_warnings
 
     def _get_repo_index(self):
         if self._repo_index is None:
@@ -305,6 +420,8 @@ class WorkspaceToolExecutor:
             return self._list_dir(args)
         if name == "search_code":
             return self._search_code(args)
+        if name == "run_diagnostic":
+            return self._run_diagnostic(args)
         if name == "check_health":
             return self._check_health()
         if name == "edit_file":
@@ -358,32 +475,38 @@ class WorkspaceToolExecutor:
         target, err = self._resolve_allowed(raw_path)
         if err or target is None:
             return ToolStepOutcome(observation=err, recoverable_error=True)
-        if not target.exists():
-            return ToolStepOutcome(observation=f"File not found: {raw_path}", recoverable_error=True)
-        if not target.is_file():
-            return ToolStepOutcome(observation=f"Path is a directory, not a file: {raw_path} (use list_dir).", recoverable_error=True)
-        if target.suffix.lower() in BINARY_SUFFIXES:
-            return ToolStepOutcome(observation=f"Skipped binary file: {raw_path}", recoverable_error=True)
 
-        try:
-            text = target.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            return ToolStepOutcome(observation=f"Could not read {raw_path}: {exc}", recoverable_error=True)
+        in_memory = target in self.staged_files
+        if not in_memory:
+            if not target.exists():
+                return ToolStepOutcome(observation=f"File not found: {raw_path}", recoverable_error=True)
+            if not target.is_file():
+                return ToolStepOutcome(observation=f"Path is a directory, not a file: {raw_path} (use list_dir).", recoverable_error=True)
+            if target.suffix.lower() in BINARY_SUFFIXES:
+                return ToolStepOutcome(observation=f"Skipped binary file: {raw_path}", recoverable_error=True)
+            try:
+                text = target.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                return ToolStepOutcome(observation=f"Could not read {raw_path}: {exc}", recoverable_error=True)
+        else:
+            text = self.staged_files[target]
 
         all_lines = text.splitlines()
         total = len(all_lines)
         start = max(1, int(args.get("start_line") or 1))
         default_span = 800 if self.max_file_chars >= 32_000 else 250
-        end = min(total, max(start, int(args.get("end_line") or (start + default_span - 1))))
-        selected = all_lines[start - 1 : end]
+        end = min(total, max(start, int(args.get("end_line") or (start + default_span - 1)))) if total else 0
+        selected = all_lines[start - 1 : end] if total else []
         numbered = "\n".join(f"{idx:>4} | {line}" for idx, line in enumerate(selected, start=start))
         if len(numbered) > self.max_file_chars:
             numbered = numbered[: self.max_file_chars] + "\n... (output truncated to mode file budget)"
 
-        if self.taint is not None:
+        if self.taint is not None and not in_memory:
             self.taint.observe_workspace_text(raw_path, numbered)
 
-        header = f"File: {raw_path} (lines {start}-{end} of {total})"
+        stage_tag = " [staged in-memory]" if in_memory else ""
+        self._emit("read", f"`{self._rel_display(target)}` lines {start}–{end} of {total}{stage_tag}")
+        header = f"File: {raw_path} (lines {start}-{end} of {total}){stage_tag}"
         return ToolStepOutcome(observation=f"{header}\n{numbered}")
 
     def _read_symbol(self, args: dict[str, Any]) -> ToolStepOutcome:
@@ -488,11 +611,17 @@ class WorkspaceToolExecutor:
                     break
 
         hits: list[str] = []
+        seen_paths: set[Path] = set()
         for file_path in candidates:
-            try:
-                content = file_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
+            resolved_fp = file_path.resolve(strict=False)
+            seen_paths.add(resolved_fp)
+            if resolved_fp in self.staged_files:
+                content = self.staged_files[resolved_fp]
+            else:
+                try:
+                    content = file_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
             try:
                 rel = str(file_path.relative_to(self.workspace_root))
             except ValueError:
@@ -505,9 +634,46 @@ class WorkspaceToolExecutor:
             if len(hits) >= 100:
                 break
 
+        # Also check any newly staged files that do not exist on disk yet
+        if len(hits) < 100:
+            for staged_path, content in self.staged_files.items():
+                if staged_path in seen_paths:
+                    continue
+                if target.is_file() and staged_path != target.resolve(strict=False):
+                    continue
+                if target.is_dir() and not _is_relative_to(staged_path, target.resolve(strict=False)):
+                    continue
+                if not fnmatch.fnmatch(staged_path.name, file_glob):
+                    continue
+                rel = self._rel_display(staged_path)
+                for line_no, line in enumerate(content.splitlines(), start=1):
+                    if matcher.search(line):
+                        hits.append(f"{rel}:{line_no}: {line.strip()[:160]}")
+                        if len(hits) >= 100:
+                            break
+                if len(hits) >= 100:
+                    break
+
+        self._emit("search", f"Search `{pattern_raw}` ({file_glob}) → {len(hits)} hit(s)")
         if not hits:
             return ToolStepOutcome(observation=f"No matches found for '{pattern_raw}' in {raw_path}.")
         return ToolStepOutcome(observation=f"Search hits ({len(hits)}):\n" + "\n".join(hits))
+
+    def _run_diagnostic(self, args: dict[str, Any]) -> ToolStepOutcome:
+        from ai.engine.diagnostics import run_diagnostic_check
+
+        check = str(args.get("check", "")).strip()
+        target = str(args.get("target", "") or "").strip()
+        if not check:
+            return ToolStepOutcome(observation="run_diagnostic requires 'check' (tests, lint, git_diff, git_status).", recoverable_error=True)
+        label = f"`{check}`" + (f" ({target})" if target else "")
+        self._emit("step", f"Running diagnostic {label}")
+        output = run_diagnostic_check(self.workspace_root, self._get_repo_index(), check, target=target)
+        if self.taint is not None:
+            self.taint.observe_workspace_text(f"diagnostic:{check}", output)
+        failed = "FAILED" in output or "ISSUES FOUND" in output or "Unsupported diagnostic" in output
+        self._emit("warn" if failed else "ok", f"Diagnostic {label} finished")
+        return ToolStepOutcome(observation=output, recoverable_error=failed)
 
     def _check_health(self) -> ToolStepOutcome:
         from core.slash_commands import SLASH_ROUTER, SlashContext
@@ -538,7 +704,8 @@ class WorkspaceToolExecutor:
         in_memory = target in self.staged_files
         if not in_memory and not target.exists():
             if not old_text:
-                self.staged_files[target] = new_text
+                self._stage_file(target, new_text)
+                self._emit("patch", f"Staged new file `{self._rel_display(target)}`")
                 return ToolStepOutcome(
                     proposed_action=AgentAction(
                         action="code_write",
@@ -577,7 +744,8 @@ class WorkspaceToolExecutor:
                 updated_norm = norm_existing.replace(norm_old, norm_new, 1)
                 if "\r\n" in existing:
                     updated_norm = updated_norm.replace("\n", "\r\n")
-                self.staged_files[target] = updated_norm
+                self._stage_file(target, updated_norm)
+                self._emit("patch", f"Staged surgical edit to `{self._rel_display(target)}`")
                 return ToolStepOutcome(
                     proposed_action=AgentAction(
                         action="code_write",
@@ -604,7 +772,8 @@ class WorkspaceToolExecutor:
             )
 
         updated = existing.replace(old_text, new_text, 1)
-        self.staged_files[target] = updated
+        self._stage_file(target, updated)
+        self._emit("patch", f"Staged surgical edit to `{self._rel_display(target)}`")
         return ToolStepOutcome(
             proposed_action=AgentAction(
                 action="code_write",
@@ -625,7 +794,8 @@ class WorkspaceToolExecutor:
         if err or target is None:
             return ToolStepOutcome(observation=err, recoverable_error=True)
 
-        self.staged_files[target] = content
+        self._stage_file(target, content)
+        self._emit("patch", f"Staged file write `{self._rel_display(target)}`")
         return ToolStepOutcome(
             proposed_action=AgentAction(
                 action="code_write",
@@ -647,6 +817,48 @@ class WorkspaceToolExecutor:
             normalized_cmd = f"run {raw_cmd}"
         else:
             normalized_cmd = raw_cmd
+
+        # Smart in-loop execution for safe Tier-0 / dev-verification commands
+        # (Skipped when session is tainted OR when unapplied staged_files exist so tests never run on stale disk!)
+        if (
+            self.in_loop_shell
+            and not self.staged_files
+            and not (self.taint is not None and self.taint.is_tainted)
+        ):
+            from ai.engine.diagnostics import run_safe_workspace_command
+
+            handled, rc, out = run_safe_workspace_command(
+                self.workspace_root,
+                self.current_dir,
+                raw_cmd,
+                allow_outside_workspace=self.allow_outside_workspace,
+            )
+            if handled:
+                self._emit("step", f"Ran `{raw_cmd}` (exit {rc})")
+                if self.taint is not None and out:
+                    self.taint.observe_workspace_text(f"shell:{raw_cmd[:40]}", out)
+                self._emit("ok" if rc == 0 else "warn", f"`{raw_cmd}` → exit {rc}")
+                return ToolStepOutcome(
+                    observation=f"[Command: {raw_cmd} | exit_code={rc}]\n{out}",
+                    recoverable_error=(rc != 0),
+                )
+
+            if self.shell_runner is not None and first in self.command_names:
+                from ai.risk_classifier import classify_risk
+                from ai.safety import SafetyPolicy
+
+                safety_dec = SafetyPolicy().check_action("shell", raw_cmd, taint=self.taint)
+                risk_dec = classify_risk("shell", raw_cmd, taint=self.taint)
+                if not safety_dec.requires_approval and safety_dec.level == "low" and not risk_dec.requires_approval:
+                    self._emit("step", f"Running `{raw_cmd}`")
+                    ok, out = self.shell_runner(raw_cmd)
+                    if self.taint is not None and out:
+                        self.taint.observe_workspace_text(f"shell:{raw_cmd[:40]}", out)
+                    self._emit("ok" if ok else "warn", f"`{raw_cmd}` → {'ok' if ok else 'failed'}")
+                    return ToolStepOutcome(
+                        observation=f"[Command: {raw_cmd} | success={ok}]\n{out or '(no output)'}",
+                        recoverable_error=(not ok),
+                    )
 
         return ToolStepOutcome(
             proposed_action=AgentAction(

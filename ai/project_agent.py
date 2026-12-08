@@ -35,7 +35,7 @@ from time import perf_counter
 
 from ai.actions import FileWrite
 from ai.code_writer import FileSnapshot, apply_file_writes
-from ai.engine.diagnostics import run_diagnostic_check
+from ai.engine.diagnostics import run_diagnostic_check, run_safe_workspace_command
 from ai.engine.diff_review import review_working_changes
 from ai.engine.git_context import capture_git_context
 from ai.engine.hybrid_router import is_hybrid_env_enabled, select_phase_providers
@@ -834,6 +834,28 @@ class ProjectAgent:
         self.emit("search", f"Diagnose {desc}")
         return run_diagnostic_check(self.root, self.repo_index, check, target=target)
 
+    def run_command(self, command: str) -> str:
+        """Execute a safe read-only or dev-verification command (`pytest`, `git log`, `ruff check`, etc.)."""
+        self._check_cancel()
+        cleaned = (command or "").strip()
+        if not cleaned:
+            return "(empty command)"
+        self.emit("step", f"Run `{cleaned}`")
+        handled, rc, out = run_safe_workspace_command(
+            self.root,
+            self.current_dir,
+            cleaned,
+            allow_outside_workspace=self.allow_outside_workspace,
+        )
+        if not handled:
+            self.emit("warn", f"Skipped unwhitelisted command `{cleaned}` during autonomous phase")
+            return (
+                f"[command skipped: `{cleaned}` requires interactive shell approval; "
+                "use safe verification commands like `pytest`, `ruff check`, `git status`, `git diff`, `git log`, `node --check`, `tsc --noEmit`]"
+            )
+        self.emit("ok" if rc == 0 else "warn", f"`{cleaned}` → exit {rc}")
+        return f"[command `{cleaned}` | exit_code={rc}]\n{out}"
+
     def read_chunk(self, rel: str, start: int = 1, end: int | None = None, *, quiet: bool = False) -> bool:
         self._check_cancel()
         resolved = self._find_file(rel) or rel
@@ -1189,6 +1211,7 @@ class ProjectAgent:
                 '"find_symbol": [{"query": "symbol_name"}], '
                 '"search": [{"pattern": "regex or text", "glob": "*.py"}], '
                 '"diagnose": [{"check": "tests|lint|git_diff|git_status", "target": "optional/file"}], '
+                '"run_command": [{"command": "pytest -q -k name | git log -n 5 | ruff check ."}], '
                 f'"done": false, {final_spec}}}\n'
                 f"Rules: request at most {MAX_READS_PER_ROUND} reads/read_symbol calls (max 400 lines each), 3 searches, and 2 diagnose checks per round; "
                 "use `diagnose` with check='tests' or 'git_diff' when debugging test failures or uncommitted edits; "
@@ -1259,6 +1282,12 @@ class ProjectAgent:
                 elif isinstance(item, str) and item.strip():
                     diag_out = self.diagnose(item.strip())
                     self.notes.append(f"- diagnose `{item.strip()}`:\n{diag_out[:3000]}")
+                    progressed = True
+            for item in list(decision.get("run_command") or [])[:2]:
+                cmd_str = str(item.get("command") or "") if isinstance(item, dict) else (item if isinstance(item, str) else "")
+                if cmd_str.strip():
+                    cmd_out = self.run_command(cmd_str.strip())
+                    self.notes.append(f"- run_command `{cmd_str.strip()}`:\n{cmd_out[:3000]}")
                     progressed = True
             if not progressed:
                 return decision
@@ -1563,7 +1592,8 @@ class ProjectAgent:
         file_reqs = payload.get("need_read") or []
         search_reqs = payload.get("need_search") or []
         diag_reqs = payload.get("need_diagnose") or []
-        if not (sym_reqs or file_reqs or search_reqs or diag_reqs):
+        cmd_reqs = payload.get("need_command") or []
+        if not (sym_reqs or file_reqs or search_reqs or diag_reqs or cmd_reqs):
             return ""
         sections: list[str] = []
         for item in list(sym_reqs)[:6]:
@@ -1601,6 +1631,11 @@ class ProjectAgent:
             elif isinstance(item, str) and item.strip():
                 out = self.diagnose(item.strip())
                 sections.append(f"### Diagnostic `{item.strip()}`\n{out[:2500]}")
+        for item in list(cmd_reqs)[:2]:
+            cmd_str = str(item.get("command") or "") if isinstance(item, dict) else (item if isinstance(item, str) else "")
+            if cmd_str.strip():
+                out = self.run_command(cmd_str.strip())
+                sections.append(f"### Command `{cmd_str.strip()}`\n{out[:2500]}")
         return "\n\n".join(s for s in sections if s)
 
     def _verify_and_fix_step(

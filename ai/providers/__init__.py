@@ -6,6 +6,8 @@ from ai.providers.base import (
     ProviderTurnResult,
     ToolCall,
     ToolSpec,
+    format_ollama_chat_messages,
+    format_openai_messages,
     normalize_gemini_model,
 )
 from ai.providers.gemini_adapter import call_gemini, create_gemini_client
@@ -22,5 +24,7 @@ __all__ = [
     "call_ollama",
     "create_gemini_client",
     "create_groq_client",
+    "format_ollama_chat_messages",
+    "format_openai_messages",
     "normalize_gemini_model",
 ]
