@@ -265,6 +265,15 @@ class RiskClassifier:
             cmd = args_str[len("run_command "):].strip()
             return self._classify_shell_chain(cmd)
 
+        if args_lower.startswith("start_background "):
+            cmd = args_str[len("start_background "):].strip()
+            if has_shell_subexpression_or_metachar(cmd) or re.search(r"[;|&]", cmd):
+                return self._tier2("Background command with shell chaining/metacharacters requires confirmation")
+            return self._tier1("Background process launch", action_key="background_process")
+
+        if args_lower.startswith("stop_task"):
+            return self._tier1("Stop managed background task", action_key="background_process")
+
         return self._tier1("Tool execution", action_key="tool")
 
     def _classify_pc(self, args_str: str, args_lower: str) -> RiskDecision:

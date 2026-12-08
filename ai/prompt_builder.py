@@ -147,16 +147,24 @@ def build_prompt(planner, user_text, *, workspace_context="", inspection_objecti
     )
     tool_rules = (
         "\n\nNATIVE WORKSPACE TOOLS & FULL PC CONTROL:\n"
-        "Prefer structured native function calls (`read_file`, `list_dir`, `search_code`, "
-        "`edit_file` surgical search-and-replace, `write_file`, `run_shell`, `check_health`).\n"
+        "Prefer structured native function calls (`read_file`, `read_symbol`, `find_symbol`, `repo_map`, "
+        "`list_dir`, `glob_files`, `search_code`, `edit_file` surgical search-and-replace, `write_file`, "
+        "`run_shell`, `run_diagnostic`, `web_fetch`, `start_background`, `check_task`, `stop_task`, "
+        "`browser_action`, `check_health`).\n"
         "If running via JSON-envelope mode without native function-call transport (e.g. Local/Colab Ollama models like Gemma 4, Qwen, DeepSeek, Llama), "
         "you can invoke any workspace tool directly by returning:\n"
         '  {"action":"tool_call","tool":"list_dir","args":{"path":"."}}\n'
-        '  {"action":"tool_call","tool":"search_code","args":{"pattern":"search_term","path":"."}}\n'
+        '  {"action":"tool_call","tool":"glob_files","args":{"pattern":"**/*.py","path":"."}}\n'
+        '  {"action":"tool_call","tool":"search_code","args":{"pattern":"search_term","path":".","context_lines":2}}\n'
         '  {"action":"tool_call","tool":"read_file","args":{"path":"src/app.py","start_line":1,"end_line":400}}\n'
         '  {"action":"tool_call","tool":"edit_file","args":{"path":"src/app.py","old_text":"exact old block","new_text":"replacement block","explanation":"why","continue_after_result":false}}\n'
         '  {"action":"tool_call","tool":"write_file","args":{"path":"src/new.py","content":"complete file","explanation":"why","continue_after_result":false}}\n'
         '  {"action":"tool_call","tool":"run_shell","args":{"command":"pytest -q","explanation":"run tests","continue_after_result":true}}\n'
+        '  {"action":"tool_call","tool":"start_background","args":{"command":"python -m http.server 8000","label":"web preview"}}\n'
+        '  {"action":"tool_call","tool":"check_task","args":{"task_id":"bg_1","wait_seconds":1.0}}\n'
+        '  {"action":"tool_call","tool":"web_fetch","args":{"url":"http://127.0.0.1:8000"}}\n'
+        '  {"action":"tool_call","tool":"stop_task","args":{"task_id":"bg_1"}}\n'
+        '  {"action":"tool_call","tool":"browser_action","args":{"operation":"goto","url":"http://127.0.0.1:8000"}}\n'
         "You can also batch multiple tool calls in one turn: "
         '{"action":"tool_calls","calls":[{"tool":"read_file","args":{"path":"a.py"}},{"tool":"read_file","args":{"path":"b.py"}}]}\n'
         "You can also control the PC and browser using action=tool with these typed tools:\n"

@@ -168,6 +168,25 @@ class ToolWorker(QThread):
                 op = tool_args.get("operation", "windows")
                 res = self.bridge.pc(op, **tool_args)
                 self.result_ready.emit(CommandResult(output=str(res), success=True))
+            elif tool == "start_background":
+                import json
+                from ai.runtime.task_manager import get_background_task_manager
+
+                mgr = get_background_task_manager()
+                summary = mgr.start_task(
+                    str(tool_args.get("command", "")),
+                    cwd=tool_args.get("cwd") or self.bridge.shell.ctx.cwd,
+                    workspace_root=tool_args.get("workspace_root") or self.bridge.shell.ctx.cwd,
+                    allow_outside_workspace=bool(tool_args.get("allow_outside_workspace", False)),
+                    label=str(tool_args.get("label", "") or ""),
+                )
+                self.result_ready.emit(CommandResult(output=json.dumps(summary, indent=2), success=True))
+            elif tool == "stop_task":
+                from ai.runtime.task_manager import get_background_task_manager
+
+                mgr = get_background_task_manager()
+                ok, msg = mgr.stop_task(str(tool_args.get("task_id", "")))
+                self.result_ready.emit(CommandResult(output=msg, success=ok))
             else:
                 self.result_ready.emit(CommandResult(output=f"Unknown tool: {tool}", success=False))
         except Exception as exc:

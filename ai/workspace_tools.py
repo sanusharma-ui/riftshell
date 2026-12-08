@@ -10,12 +10,17 @@ Provides schema-validated, workspace-bounded tools:
 from __future__ import annotations
 
 import fnmatch
+import html as html_lib
+import ipaddress
 import json
+from pathlib import Path, PurePosixPath
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
 
 from ai.actions import AgentAction, FileWrite
 from ai.providers.base import ToolCall, ToolSpec
@@ -42,14 +47,17 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "find_symbol",
         "repo_map",
         "list_dir",
+        "glob_files",
         "search_code",
         "run_diagnostic",
+        "web_fetch",
+        "check_task",
         "check_health",
     }
 )
 
 EFFECT_TOOLS: frozenset[str] = frozenset(
-    {"edit_file", "write_file", "run_shell"}
+    {"edit_file", "write_file", "run_shell", "start_background", "stop_task", "browser_action"}
 )
 
 CORE_TOOL_SPECS: tuple[ToolSpec, ...] = (
@@ -122,8 +130,24 @@ CORE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         },
     ),
     ToolSpec(
+        name="glob_files",
+        description=(
+            "Fast pattern-based file discovery across the workspace (for example '**/*.py', 'src/*.ts', '*test*'). "
+            "Respects ignored directories and sensitive-file protections."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "Glob pattern such as '**/*.py' or 'ui/*.py'."},
+                "path": {"type": "string", "description": "Directory root to search inside (default '.')."},
+                "max_results": {"type": "integer", "description": "Maximum matching file paths to return (default 150)."},
+            },
+            "required": ["pattern"],
+        },
+    ),
+    ToolSpec(
         name="search_code",
-        description="Search across workspace files for a text pattern or regular expression.",
+        description="Search across workspace files for a text pattern or regular expression, with optional context lines.",
         parameters={
             "type": "object",
             "properties": {
@@ -131,6 +155,8 @@ CORE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 "path": {"type": "string", "description": "Directory or file to search within (default '.')."},
                 "file_glob": {"type": "string", "description": "Optional filename filter such as '*.py'."},
                 "is_regex": {"type": "boolean", "description": "Interpret pattern as regex (default false)."},
+                "context_lines": {"type": "integer", "description": "Optional surrounding context lines (0-5, default 0)."},
+                "max_results": {"type": "integer", "description": "Maximum matching hits to return (default 80)."},
             },
             "required": ["pattern"],
         },
@@ -219,6 +245,88 @@ CORE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         },
     ),
     ToolSpec(
+        name="web_fetch",
+        description=(
+            "Fetch text or JSON from an HTTP/HTTPS URL (such as documentation or a running local dev server "
+            "at http://127.0.0.1:PORT). External responses taint the run as untrusted data."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "HTTP or HTTPS URL to fetch."},
+                "max_chars": {"type": "integer", "description": "Maximum response characters to return (default 12000)."},
+            },
+            "required": ["url"],
+        },
+    ),
+    ToolSpec(
+        name="start_background",
+        description=(
+            "Start a long-running dev server, watcher, or background command inside a Job-Object-contained process "
+            "(for example 'python -m http.server 8000' or 'npm run dev'). Returns a task_id (e.g. bg_1)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Exact command to run in the background."},
+                "label": {"type": "string", "description": "Short label for the background task."},
+                "explanation": {"type": "string", "description": "Concise reason for starting this background task."},
+            },
+            "required": ["command"],
+        },
+    ),
+    ToolSpec(
+        name="check_task",
+        description=(
+            "Check live status (running/exited), PID, exit code, and recent output lines of a background task "
+            "started with start_background, or list all tracked background tasks when task_id is omitted."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "Background task ID (e.g. 'bg_1'). Omit to list all tasks."},
+                "tail_lines": {"type": "integer", "description": "Number of recent output lines to return (default 40)."},
+                "wait_seconds": {"type": "number", "description": "Optional seconds (0-10) to wait before reading output."},
+            },
+            "required": [],
+        },
+    ),
+    ToolSpec(
+        name="stop_task",
+        description="Stop a managed background task and its child process tree by task_id (e.g. 'bg_1').",
+        parameters={
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "Background task ID to terminate."},
+            },
+            "required": ["task_id"],
+        },
+    ),
+    ToolSpec(
+        name="browser_action",
+        description=(
+            "Control or inspect a live browser page via RiftShell's Playwright controller "
+            "(goto, snapshot, read_page_text, click, type, press, scroll, back, tabs, close)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "operation": {
+                    "type": "string",
+                    "enum": ["goto", "snapshot", "read_page_text", "click", "type", "press", "scroll", "back", "tabs", "close"],
+                    "description": "Browser operation to run.",
+                },
+                "url": {"type": "string", "description": "Target URL for 'goto'."},
+                "ref": {"type": "string", "description": "Element reference like 'e5' for click/type."},
+                "target": {"type": "string", "description": "Visible text/selector target for click."},
+                "text": {"type": "string", "description": "Text to fill for 'type'."},
+                "key": {"type": "string", "description": "Key name for 'press' (e.g. 'Enter')."},
+                "pixels": {"type": "integer", "description": "Scroll pixels (positive down, negative up)."},
+            },
+            "required": ["operation"],
+        },
+    ),
+    ToolSpec(
         name="check_health",
         description="Run RiftShell's built-in system, ConPTY, provider, disk, and security health diagnostics.",
         parameters={
@@ -293,6 +401,10 @@ class WorkspaceToolExecutor:
         shell_runner: Callable[[str], tuple[bool, str]] | None = None,
         activity_callback: Callable[[str, str], None] | None = None,
         initial_staged_files: dict[Path, str] | None = None,
+        http_opener: Callable[..., Any] | None = None,
+        task_manager: Any = None,
+        background_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        browser_runner: Callable[[str, dict[str, Any]], str] | None = None,
     ) -> None:
         self.workspace_root = workspace_root.resolve(strict=False)
         self.current_dir = current_dir.resolve(strict=False)
@@ -304,6 +416,10 @@ class WorkspaceToolExecutor:
         self.in_loop_shell = in_loop_shell
         self.shell_runner = shell_runner
         self.activity_callback = activity_callback
+        self.http_opener = http_opener or urllib.request.urlopen
+        self.task_manager = task_manager
+        self.background_runner = background_runner
+        self.browser_runner = browser_runner
         self.staged_files: dict[Path, str] = {}
         self.original_files: dict[Path, str | None] = {}
         self._repo_index = None
@@ -418,10 +534,22 @@ class WorkspaceToolExecutor:
             return self._repo_map(args)
         if name == "list_dir":
             return self._list_dir(args)
+        if name == "glob_files":
+            return self._glob_files(args)
         if name == "search_code":
             return self._search_code(args)
         if name == "run_diagnostic":
             return self._run_diagnostic(args)
+        if name == "web_fetch":
+            return self._web_fetch(args)
+        if name == "start_background":
+            return self._start_background(args)
+        if name == "check_task":
+            return self._check_task(args)
+        if name == "stop_task":
+            return self._stop_task(args)
+        if name == "browser_action":
+            return self._browser_action(args)
         if name == "check_health":
             return self._check_health()
         if name == "edit_file":
@@ -575,6 +703,72 @@ class WorkspaceToolExecutor:
             lines.append(f"  ... (+{len(children) - limit} more entries)")
         return ToolStepOutcome(observation="\n".join(lines))
 
+    def _glob_files(self, args: dict[str, Any]) -> ToolStepOutcome:
+        pattern = str(args.get("pattern", "")).strip().replace("\\", "/")
+        if not pattern:
+            return ToolStepOutcome(observation="glob_files requires a non-empty 'pattern'.", recoverable_error=True)
+        raw_path = str(args.get("path", ".") or ".").strip()
+        target, err = self._resolve_allowed(raw_path)
+        if err or target is None:
+            return ToolStepOutcome(observation=err, recoverable_error=True)
+        if not target.exists() or not target.is_dir():
+            return ToolStepOutcome(observation=f"Directory not found: {raw_path}", recoverable_error=True)
+
+        limit = max(1, min(400, int(args.get("max_results") or 150)))
+
+        def _glob_match(rel_posix: str) -> bool:
+            norm = rel_posix.lstrip("./")
+            if "/" not in pattern:
+                return fnmatch.fnmatch(PurePosixPath(norm).name, pattern)
+            if PurePosixPath(norm).match(pattern) or fnmatch.fnmatch(norm, pattern):
+                return True
+            if pattern.startswith("**/"):
+                return fnmatch.fnmatch(norm, pattern[3:]) or fnmatch.fnmatch(PurePosixPath(norm).name, pattern[3:])
+            return False
+
+        matches: list[tuple[str, int]] = []
+        seen_paths: set[Path] = set()
+        for item in sorted(target.rglob("*")):
+            if any(part in IGNORED_DIRECTORIES for part in item.parts):
+                continue
+            if not item.is_file() or _is_sensitive_file(item):
+                continue
+            resolved_item = item.resolve(strict=False)
+            seen_paths.add(resolved_item)
+            try:
+                rel = resolved_item.relative_to(target.resolve(strict=False)).as_posix()
+            except ValueError:
+                rel = self._rel_display(resolved_item)
+            if _glob_match(rel):
+                try:
+                    size = resolved_item.stat().st_size
+                except OSError:
+                    size = 0
+                matches.append((self._rel_display(resolved_item), size))
+
+        for staged_path, content in sorted(self.staged_files.items()):
+            if staged_path in seen_paths or _is_sensitive_file(staged_path):
+                continue
+            if not _is_relative_to(staged_path, target.resolve(strict=False)):
+                continue
+            try:
+                rel = staged_path.relative_to(target.resolve(strict=False)).as_posix()
+            except ValueError:
+                rel = self._rel_display(staged_path)
+            if _glob_match(rel):
+                matches.append((self._rel_display(staged_path), len(content.encode("utf-8", errors="ignore"))))
+
+        self._emit("search", f"Glob `{pattern}` in `{raw_path}` → {len(matches)} file(s)")
+        if not matches:
+            return ToolStepOutcome(observation=f"No files matching '{pattern}' found in {raw_path}.")
+
+        lines = [f"Glob matches for `{pattern}` ({len(matches)} file(s)):"]
+        for rel, size in matches[:limit]:
+            lines.append(f"  {rel} ({size:,} B)")
+        if len(matches) > limit:
+            lines.append(f"  ... (+{len(matches) - limit} more matching files)")
+        return ToolStepOutcome(observation="\n".join(lines))
+
     def _search_code(self, args: dict[str, Any]) -> ToolStepOutcome:
         pattern_raw = str(args.get("pattern", "")).strip()
         if not pattern_raw:
@@ -588,6 +782,8 @@ class WorkspaceToolExecutor:
 
         file_glob = str(args.get("file_glob", "*") or "*").strip()
         use_regex = bool(args.get("is_regex", False))
+        ctx_lines = max(0, min(5, int(args.get("context_lines") or 0)))
+        max_hits = max(1, min(200, int(args.get("max_results") or 80)))
         try:
             matcher = (
                 re.compile(pattern_raw, re.IGNORECASE)
@@ -611,7 +807,29 @@ class WorkspaceToolExecutor:
                     break
 
         hits: list[str] = []
+        hit_count = 0
         seen_paths: set[Path] = set()
+
+        def _scan_text(rel_label: str, text_body: str) -> None:
+            nonlocal hit_count
+            all_lines = text_body.splitlines()
+            total = len(all_lines)
+            for idx, line in enumerate(all_lines):
+                if hit_count >= max_hits:
+                    break
+                if matcher.search(line):
+                    hit_count += 1
+                    if ctx_lines == 0:
+                        hits.append(f"{rel_label}:{idx + 1}: {line.strip()[:160]}")
+                    else:
+                        lo = max(0, idx - ctx_lines)
+                        hi = min(total, idx + ctx_lines + 1)
+                        block = [f"--- {rel_label}:{idx + 1} ---"]
+                        for cur in range(lo, hi):
+                            marker = ">" if cur == idx else " "
+                            block.append(f"  {marker} {cur + 1:>4} | {all_lines[cur][:180]}")
+                        hits.append("\n".join(block))
+
         for file_path in candidates:
             resolved_fp = file_path.resolve(strict=False)
             seen_paths.add(resolved_fp)
@@ -626,16 +844,12 @@ class WorkspaceToolExecutor:
                 rel = str(file_path.relative_to(self.workspace_root))
             except ValueError:
                 rel = str(file_path)
-            for line_no, line in enumerate(content.splitlines(), start=1):
-                if matcher.search(line):
-                    hits.append(f"{rel}:{line_no}: {line.strip()[:160]}")
-                    if len(hits) >= 100:
-                        break
-            if len(hits) >= 100:
+            _scan_text(rel, content)
+            if hit_count >= max_hits:
                 break
 
         # Also check any newly staged files that do not exist on disk yet
-        if len(hits) < 100:
+        if hit_count < max_hits:
             for staged_path, content in self.staged_files.items():
                 if staged_path in seen_paths:
                     continue
@@ -645,19 +859,14 @@ class WorkspaceToolExecutor:
                     continue
                 if not fnmatch.fnmatch(staged_path.name, file_glob):
                     continue
-                rel = self._rel_display(staged_path)
-                for line_no, line in enumerate(content.splitlines(), start=1):
-                    if matcher.search(line):
-                        hits.append(f"{rel}:{line_no}: {line.strip()[:160]}")
-                        if len(hits) >= 100:
-                            break
-                if len(hits) >= 100:
+                _scan_text(self._rel_display(staged_path), content)
+                if hit_count >= max_hits:
                     break
 
-        self._emit("search", f"Search `{pattern_raw}` ({file_glob}) → {len(hits)} hit(s)")
+        self._emit("search", f"Search `{pattern_raw}` ({file_glob}) → {hit_count} hit(s)")
         if not hits:
             return ToolStepOutcome(observation=f"No matches found for '{pattern_raw}' in {raw_path}.")
-        return ToolStepOutcome(observation=f"Search hits ({len(hits)}):\n" + "\n".join(hits))
+        return ToolStepOutcome(observation=f"Search hits ({hit_count}):\n" + "\n".join(hits))
 
     def _run_diagnostic(self, args: dict[str, Any]) -> ToolStepOutcome:
         from ai.engine.diagnostics import run_diagnostic_check
@@ -674,6 +883,269 @@ class WorkspaceToolExecutor:
         failed = "FAILED" in output or "ISSUES FOUND" in output or "Unsupported diagnostic" in output
         self._emit("warn" if failed else "ok", f"Diagnostic {label} finished")
         return ToolStepOutcome(observation=output, recoverable_error=failed)
+
+    @staticmethod
+    def _is_loopback_host(host: str) -> bool:
+        clean = (host or "").strip().lower().strip("[]")
+        if clean in {"localhost", "127.0.0.1", "::1"}:
+            return True
+        try:
+            return ipaddress.ip_address(clean).is_loopback
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _is_blocked_metadata_host(host: str) -> bool:
+        clean = (host or "").strip().lower().strip("[]")
+        if clean in {
+            "169.254.169.254",
+            "metadata.google.internal",
+            "metadata.goog",
+            "100.100.100.200",
+        }:
+            return True
+        try:
+            ip = ipaddress.ip_address(clean)
+            return ip.is_link_local
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _extract_http_text(raw_body: str, content_type: str) -> str:
+        if "html" not in (content_type or "").lower():
+            return raw_body
+        cleaned = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", raw_body)
+        cleaned = re.sub(r"(?s)<!--.*?-->", " ", cleaned)
+        cleaned = re.sub(r"(?i)<(?:br|p|div|li|tr|h[1-6])[^>]*>", "\n", cleaned)
+        cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+        cleaned = html_lib.unescape(cleaned)
+        lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines()]
+        return "\n".join(ln for ln in lines if ln)
+
+    def _web_fetch(self, args: dict[str, Any]) -> ToolStepOutcome:
+        from ai.security.taint import TaintLevel, detect_injection_markers
+
+        url = str(args.get("url", "") or "").strip()
+        if not url:
+            return ToolStepOutcome(observation="web_fetch requires a non-empty 'url'.", recoverable_error=True)
+        parsed = urllib.parse.urlsplit(url)
+        scheme = (parsed.scheme or "").lower()
+        host = parsed.hostname or ""
+        if scheme not in {"http", "https"} or not host:
+            return ToolStepOutcome(
+                observation=f"Blocked unsupported URL '{url}'. Only http:// and https:// URLs are allowed.",
+                recoverable_error=True,
+            )
+        if self._is_blocked_metadata_host(host):
+            return ToolStepOutcome(
+                observation=f"Blocked restricted metadata endpoint: {host}",
+                recoverable_error=True,
+            )
+
+        max_chars = max(500, min(40_000, int(args.get("max_chars") or 12_000)))
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "RiftShell-Orbit/1.2",
+                "Accept": "text/html,application/json,text/plain,*/*",
+            },
+            method="GET",
+        )
+        self._emit("search", f"Fetching `{url}`")
+        try:
+            with self.http_opener(req, timeout=12) as resp:
+                status = getattr(resp, "status", None) or getattr(resp, "code", 200)
+                headers = getattr(resp, "headers", None)
+                content_type = (
+                    headers.get("Content-Type", "")
+                    if headers is not None and hasattr(headers, "get")
+                    else ""
+                )
+                raw_bytes = resp.read(max_chars * 4)
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read(1500).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            return ToolStepOutcome(
+                observation=f"HTTP {exc.code} fetching {url}: {exc.reason}\n{err_body}".strip(),
+                recoverable_error=True,
+            )
+        except Exception as exc:
+            return ToolStepOutcome(observation=f"web_fetch failed for {url}: {exc}", recoverable_error=True)
+
+        decoded = raw_bytes.decode("utf-8", errors="replace") if isinstance(raw_bytes, (bytes, bytearray)) else str(raw_bytes)
+        text = self._extract_http_text(decoded, str(content_type))
+        if len(text) > max_chars:
+            text = text[:max_chars] + "\n... (truncated to max_chars)"
+
+        is_loopback = self._is_loopback_host(host)
+        if self.taint is not None:
+            markers = detect_injection_markers(text)
+            if markers:
+                self.taint.mark(
+                    TaintLevel.ADVERSARIAL_SUSPECTED,
+                    source=f"web:{host}",
+                    detail=url[:120],
+                    markers=markers,
+                )
+            elif not is_loopback:
+                self.taint.mark(
+                    TaintLevel.UNTRUSTED_EXTERNAL,
+                    source=f"web:{host}",
+                    detail=url[:120],
+                )
+            else:
+                self.taint.observe_workspace_text(f"localhost:{host}", text)
+
+        self._emit("ok", f"Fetched `{url}` (HTTP {status})")
+        return ToolStepOutcome(observation=f"[HTTP {status} | {content_type or 'text'} | {url}]\n{text}")
+
+    def _get_task_manager(self):
+        if self.task_manager is not None:
+            return self.task_manager
+        from ai.runtime.task_manager import get_background_task_manager
+
+        return get_background_task_manager()
+
+    def _start_background(self, args: dict[str, Any]) -> ToolStepOutcome:
+        raw_cmd = str(args.get("command", "") or "").strip()
+        label = str(args.get("label", "") or "").strip()
+        explanation = str(args.get("explanation", "") or "").strip()
+        if not raw_cmd:
+            return ToolStepOutcome(observation="start_background requires a non-empty 'command'.", recoverable_error=True)
+
+        tool_args = {
+            "command": raw_cmd,
+            "label": label,
+            "cwd": str(self.current_dir),
+            "workspace_root": str(self.workspace_root),
+            "allow_outside_workspace": bool(self.allow_outside_workspace),
+        }
+
+        if self.background_runner is not None and not (self.taint is not None and self.taint.is_tainted):
+            from ai.risk_classifier import classify_risk
+
+            decision = classify_risk("tool", f"start_background {raw_cmd}", taint=self.taint)
+            if not decision.requires_approval:
+                try:
+                    summary = self.background_runner(tool_args)
+                except Exception as exc:
+                    return ToolStepOutcome(observation=f"Could not start background task: {exc}", recoverable_error=True)
+                tid = summary.get("task_id", "bg")
+                self._emit("step", f"Started background `{tid}`: `{raw_cmd}`")
+                return ToolStepOutcome(observation=f"[Background task started]\n{json.dumps(summary, indent=2)}")
+
+        return ToolStepOutcome(
+            proposed_action=AgentAction(
+                action="tool",
+                tool="start_background",
+                tool_args=tool_args,
+                command=f"start_background {raw_cmd}",
+                message=explanation or f"Start background process `{raw_cmd}`.",
+                continue_after_result=True,
+            )
+        )
+
+    def _check_task(self, args: dict[str, Any]) -> ToolStepOutcome:
+        mgr = self._get_task_manager()
+        task_id = str(args.get("task_id", "") or "").strip()
+        tail_lines = max(1, min(200, int(args.get("tail_lines") or 40)))
+        wait_seconds = max(0.0, min(10.0, float(args.get("wait_seconds") or 0.0)))
+
+        if not task_id:
+            tasks = mgr.list_tasks()
+            if not tasks:
+                return ToolStepOutcome(observation="No background tasks have been started in this session.")
+            return ToolStepOutcome(observation="Background tasks:\n" + json.dumps(tasks, indent=2))
+
+        summary = mgr.check_task(task_id, tail_lines=tail_lines, wait_seconds=wait_seconds)
+        if summary is None:
+            return ToolStepOutcome(observation=f"Unknown background task '{task_id}'.", recoverable_error=True)
+        if self.taint is not None and summary.get("output_tail"):
+            self.taint.observe_workspace_text(f"bg:{task_id}", str(summary["output_tail"]))
+        self._emit("search", f"Task `{task_id}`: {summary['status']}")
+        return ToolStepOutcome(observation=json.dumps(summary, indent=2))
+
+    def _stop_task(self, args: dict[str, Any]) -> ToolStepOutcome:
+        task_id = str(args.get("task_id", "") or "").strip()
+        if not task_id:
+            return ToolStepOutcome(observation="stop_task requires 'task_id'.", recoverable_error=True)
+        mgr = self._get_task_manager()
+        if not mgr.has_task(task_id):
+            return ToolStepOutcome(observation=f"Unknown background task '{task_id}'.", recoverable_error=True)
+
+        if self.taint is not None and self.taint.is_tainted:
+            return ToolStepOutcome(
+                proposed_action=AgentAction(
+                    action="tool",
+                    tool="stop_task",
+                    tool_args={"task_id": task_id},
+                    command=f"stop_task {task_id}",
+                    message=f"Stop background task `{task_id}`.",
+                    continue_after_result=True,
+                )
+            )
+
+        ok, msg = mgr.stop_task(task_id)
+        self._emit("ok" if ok else "warn", f"Stopped task `{task_id}`")
+        return ToolStepOutcome(observation=msg, recoverable_error=(not ok))
+
+    def _browser_action(self, args: dict[str, Any]) -> ToolStepOutcome:
+        from ai.security.taint import TaintLevel, detect_injection_markers
+
+        op = str(args.get("operation", "") or "").strip().lower()
+        allowed_ops = {"goto", "snapshot", "read_page_text", "click", "type", "press", "scroll", "back", "tabs", "close"}
+        if op not in allowed_ops:
+            return ToolStepOutcome(
+                observation=f"Unsupported browser operation '{op}'. Choose one of: {', '.join(sorted(allowed_ops))}.",
+                recoverable_error=True,
+            )
+        if op == "goto" and not str(args.get("url", "") or "").strip():
+            return ToolStepOutcome(observation="browser_action 'goto' requires 'url'.", recoverable_error=True)
+        if op == "type" and (not str(args.get("ref", "") or "").strip() or args.get("text") is None):
+            return ToolStepOutcome(observation="browser_action 'type' requires 'ref' and 'text'.", recoverable_error=True)
+        if op == "press" and not str(args.get("key", "") or "").strip():
+            return ToolStepOutcome(observation="browser_action 'press' requires 'key'.", recoverable_error=True)
+        if op == "click" and not (str(args.get("ref", "") or "").strip() or str(args.get("target", "") or "").strip()):
+            return ToolStepOutcome(observation="browser_action 'click' requires 'ref' or 'target'.", recoverable_error=True)
+
+        clean_args = {k: v for k, v in args.items() if v is not None}
+        clean_args["operation"] = op
+        desc_arg = clean_args.get("url") or clean_args.get("ref") or clean_args.get("target") or clean_args.get("key") or ""
+        cmd_desc = f"{op} {desc_arg}".strip()
+
+        if self.browser_runner is not None:
+            from ai.risk_classifier import classify_risk
+
+            decision = classify_risk("browser", cmd_desc, taint=self.taint)
+            if not decision.requires_approval:
+                try:
+                    out = str(self.browser_runner(op, clean_args) or "")
+                except Exception as exc:
+                    return ToolStepOutcome(observation=f"Browser action '{op}' failed: {exc}", recoverable_error=True)
+                if self.taint is not None:
+                    markers = detect_injection_markers(out)
+                    self.taint.mark(
+                        TaintLevel.ADVERSARIAL_SUSPECTED if markers else TaintLevel.UNTRUSTED_EXTERNAL,
+                        source=f"browser:{op}",
+                        detail=cmd_desc[:100],
+                        markers=markers,
+                    )
+                self._emit("ok", f"Browser `{cmd_desc}`")
+                return ToolStepOutcome(observation=out or "(ok)")
+
+        return ToolStepOutcome(
+            proposed_action=AgentAction(
+                action="browser",
+                tool="browser",
+                tool_args=clean_args,
+                command=cmd_desc,
+                message=f"Execute browser action `{cmd_desc}`.",
+                continue_after_result=True,
+            )
+        )
 
     def _check_health(self) -> ToolStepOutcome:
         from core.slash_commands import SLASH_ROUTER, SlashContext

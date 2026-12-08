@@ -1026,9 +1026,13 @@ class OrbitPanel(QFrame):
                 arg_desc = action.command or f"{action.tool} {action.tool_args}".strip()
                 decision = classify_risk(action.action, arg_desc, "local", taint=active_taint)
                 if decision.session_grantable and not (active_taint and active_taint.is_tainted):
-                    get_risk_classifier().session_grant.grant(
-                        "tool" if not str(arg_desc).startswith("pc ") else "pc_control"
-                    )
+                    grant_key = "tool"
+                    desc_low = str(arg_desc).lower()
+                    if desc_low.startswith("pc "):
+                        grant_key = "pc_control"
+                    elif desc_low.startswith(("start_background", "stop_task")):
+                        grant_key = "background_process"
+                    get_risk_classifier().session_grant.grant(grant_key)
                 self._append("Orbit", f"Approved. Executing `{action.tool or action.action}`.")
                 self.status.setText(f"Executing approved {action.tool or action.action}.")
             else:

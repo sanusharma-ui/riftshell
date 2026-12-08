@@ -140,6 +140,11 @@ class AgentRun:
         output_text = str(result.output)[-obs_limit:]
         cmd_or_tool = action.command or f"{action.tool} {action.tool_args}".strip()
         self.taint.observe_action_output(action.action, cmd_or_tool, output_text)
+        planner_taint = getattr(self.planner, "taint", None)
+        if isinstance(planner_taint, TaintTracker) and self.taint.is_tainted:
+            for ev in self.taint.events:
+                if ev not in planner_taint.events:
+                    planner_taint.mark(ev.level, ev.source, ev.detail, ev.markers)
         self.observations.append(
             {
                 "action": action.action,

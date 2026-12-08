@@ -5,9 +5,15 @@ from ai.runtime.envelope import decode_json_value, extract_json_envelope, extrac
 from ai.runtime.local_fallbacks import LocalFallbackMixin
 from ai.runtime.memory import MemoryManager, compact_memory_content
 from ai.runtime.state_store import CheckpointRecord, RunRecord, RunStateStore, StepRecord
+from ai.runtime.task_manager import (
+    BackgroundTaskManager,
+    cleanup_background_tasks,
+    get_background_task_manager,
+)
 from ai.runtime.tool_loop import SuspendedToolLoop, resolve_tool_calls_turn, resume_suspended_tool_loop
 
 __all__ = [
+    "BackgroundTaskManager",
     "CheckpointRecord",
     "LocalFallbackMixin",
     "MemoryManager",
@@ -15,10 +21,12 @@ __all__ = [
     "RunStateStore",
     "StepRecord",
     "SuspendedToolLoop",
+    "cleanup_background_tasks",
     "compact_memory_content",
     "decode_json_value",
     "extract_json_envelope",
     "extract_json_tool_calls",
+    "get_background_task_manager",
     "resolve_tool_calls_turn",
     "resume_suspended_tool_loop",
 ]
