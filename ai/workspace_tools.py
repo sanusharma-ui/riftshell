@@ -10,6 +10,7 @@ Provides schema-validated, workspace-bounded tools:
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import html as html_lib
 import ipaddress
 import json
@@ -52,6 +53,7 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "run_diagnostic",
         "web_fetch",
         "check_task",
+        "update_plan",
         "check_health",
     }
 )
@@ -73,6 +75,7 @@ CORE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 "path": {"type": "string", "description": "Relative or absolute path to the file."},
                 "start_line": {"type": "integer", "description": "1-based start line (default 1)."},
                 "end_line": {"type": "integer", "description": "1-based inclusive end line (default 250)."},
+                "force": {"type": "boolean", "description": "Re-read full lines even if unchanged since an earlier read."},
             },
             "required": ["path"],
         },
@@ -327,6 +330,36 @@ CORE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         },
     ),
     ToolSpec(
+        name="update_plan",
+        description=(
+            "Maintain a concise working checklist for multi-step coding tasks so progress survives "
+            "long-horizon context compaction. Update step statuses (`pending`, `in_progress`, `done`, `blocked`)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "description": "Short task goal summary (optional on follow-up updates)."},
+                "items": {
+                    "type": "array",
+                    "description": "Ordered checklist items with step title and status.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "step": {"type": "string", "description": "Short concrete task step."},
+                            "status": {
+                                "type": "string",
+                                "enum": ["pending", "in_progress", "done", "blocked"],
+                                "description": "Current step status.",
+                            },
+                        },
+                        "required": ["step"],
+                    },
+                },
+            },
+            "required": ["items"],
+        },
+    ),
+    ToolSpec(
         name="check_health",
         description="Run RiftShell's built-in system, ConPTY, provider, disk, and security health diagnostics.",
         parameters={
@@ -405,6 +438,7 @@ class WorkspaceToolExecutor:
         task_manager: Any = None,
         background_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         browser_runner: Callable[[str, dict[str, Any]], str] | None = None,
+        initial_plan_state: dict[str, Any] | None = None,
     ) -> None:
         self.workspace_root = workspace_root.resolve(strict=False)
         self.current_dir = current_dir.resolve(strict=False)
@@ -422,10 +456,16 @@ class WorkspaceToolExecutor:
         self.browser_runner = browser_runner
         self.staged_files: dict[Path, str] = {}
         self.original_files: dict[Path, str | None] = {}
+        self._read_cache: dict[tuple[Path, int, int], str] = {}
+        self.plan_state: dict[str, Any] = dict(initial_plan_state) if initial_plan_state else {}
         self._repo_index = None
         if initial_staged_files:
             for path, content in initial_staged_files.items():
                 self._stage_file(Path(path).resolve(strict=False), content)
+
+    def clear_read_cache(self) -> None:
+        """Invalidate cached file reads (for example after long-horizon context compaction)."""
+        self._read_cache.clear()
 
     def _emit(self, kind: str, text: str) -> None:
         if self.activity_callback is not None:
@@ -550,6 +590,8 @@ class WorkspaceToolExecutor:
             return self._stop_task(args)
         if name == "browser_action":
             return self._browser_action(args)
+        if name == "update_plan":
+            return self._update_plan(args)
         if name == "check_health":
             return self._check_health()
         if name == "edit_file":
@@ -624,6 +666,17 @@ class WorkspaceToolExecutor:
         start = max(1, int(args.get("start_line") or 1))
         default_span = 800 if self.max_file_chars >= 32_000 else 250
         end = min(total, max(start, int(args.get("end_line") or (start + default_span - 1)))) if total else 0
+        force_read = bool(args.get("force", False))
+        content_digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
+        cache_key = (target.resolve(strict=False), start, end)
+        if not force_read and self._read_cache.get(cache_key) == content_digest:
+            return ToolStepOutcome(
+                observation=(
+                    f"[Cached read] `{raw_path}` (lines {start}-{end} of {total}) is unchanged since your "
+                    "earlier read in this session. Reuse those contents directly (or pass `force=true`)."
+                )
+            )
+
         selected = all_lines[start - 1 : end] if total else []
         numbered = "\n".join(f"{idx:>4} | {line}" for idx, line in enumerate(selected, start=start))
         if len(numbered) > self.max_file_chars:
@@ -632,10 +685,41 @@ class WorkspaceToolExecutor:
         if self.taint is not None and not in_memory:
             self.taint.observe_workspace_text(raw_path, numbered)
 
+        self._read_cache[cache_key] = content_digest
         stage_tag = " [staged in-memory]" if in_memory else ""
         self._emit("read", f"`{self._rel_display(target)}` lines {start}–{end} of {total}{stage_tag}")
         header = f"File: {raw_path} (lines {start}-{end} of {total}){stage_tag}"
         return ToolStepOutcome(observation=f"{header}\n{numbered}")
+
+    def _update_plan(self, args: dict[str, Any]) -> ToolStepOutcome:
+        from ai.runtime.compaction import format_plan_checklist
+
+        raw_items = args.get("items")
+        if not isinstance(raw_items, list) or not raw_items:
+            return ToolStepOutcome(observation="update_plan requires a non-empty 'items' list.", recoverable_error=True)
+
+        goal = str(args.get("goal") or self.plan_state.get("goal") or "").strip()
+        normalized: list[dict[str, str]] = []
+        for entry in raw_items[:25]:
+            if isinstance(entry, dict):
+                step_txt = str(entry.get("step") or entry.get("title") or "").strip()
+                status_txt = str(entry.get("status") or "pending").strip().lower()
+            else:
+                step_txt = str(entry).strip()
+                status_txt = "pending"
+            if status_txt not in {"pending", "in_progress", "done", "blocked"}:
+                status_txt = "pending"
+            if step_txt:
+                normalized.append({"step": step_txt, "status": status_txt})
+
+        if not normalized:
+            return ToolStepOutcome(observation="update_plan needs at least one non-empty step.", recoverable_error=True)
+
+        self.plan_state = {"goal": goal, "items": normalized}
+        done_count = sum(1 for it in normalized if it["status"] == "done")
+        self._emit("plan", f"Plan updated ({done_count}/{len(normalized)} done)")
+        rendered = format_plan_checklist(self.plan_state)
+        return ToolStepOutcome(observation=f"Working plan updated ({done_count}/{len(normalized)} done):\n{rendered}")
 
     def _read_symbol(self, args: dict[str, Any]) -> ToolStepOutcome:
         symbol = str(args.get("symbol", "")).strip()

@@ -77,12 +77,45 @@ class MemoryManager:
             entry["cwd"] = str(Path(cwd).resolve(strict=False))
         history.append(entry)
         max_messages = self.limit * 2
-        if len(history) > max_messages:
-            history = history[-max_messages:]
+        if max_messages > 0 and len(history) > max_messages:
+            history = self._compact_overflow(history, max_messages=max_messages, cwd=entry.get("cwd"))
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.path, "w", encoding="utf-8") as handle:
             json.dump(history, handle, indent=2)
+
+    @staticmethod
+    def _compact_overflow(
+        history: list[dict],
+        *,
+        max_messages: int,
+        cwd: str | None = None,
+    ) -> list[dict]:
+        """Distill overflowing older turns into one bounded summary entry instead of dropping them."""
+        if max_messages <= 2:
+            return history[-max_messages:]
+        keep_tail = max_messages - 1
+        overflow = history[:-keep_tail]
+        recent = history[-keep_tail:]
+        prior_parts: list[str] = []
+        topics: list[str] = []
+        for item in overflow:
+            role = str(item.get("role") or "")
+            txt = str(item.get("content") or "").strip()
+            if not txt:
+                continue
+            if txt.startswith("[Earlier session summary]"):
+                prior_parts.append(txt.removeprefix("[Earlier session summary]").strip())
+            elif role == "user":
+                topics.append(txt.splitlines()[0][:100])
+        if not topics and not prior_parts:
+            return recent
+        summary_bits = [*prior_parts[-2:], *(f"Asked: {t}" for t in topics[-4:])]
+        summary_text = "[Earlier session summary] " + " | ".join(b for b in summary_bits if b)
+        summary_entry: dict[str, str] = {"role": "assistant", "content": summary_text[:900]}
+        if cwd:
+            summary_entry["cwd"] = cwd
+        return [summary_entry, *recent]
 
     @staticmethod
     def _matches_cwd(entry_cwd: str | None, active_cwd: str | Path | None, default_root: str | Path | None) -> bool:
