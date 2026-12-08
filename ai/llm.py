@@ -1,7 +1,7 @@
 """ai/llm.py - Modular AgentPlanner coordinator with Native Structured Tool Calling.
 
 Coordinates local ONNX/rule intent extraction, workspace inspection, multi-provider
-failover (`Groq`, `Gemini` via official `google-genai`, and `Ollama`), cooldown budgets,
+failover (`OpenAI`, `Groq`, `Gemini` via official `google-genai`, and `Ollama`), cooldown budgets,
 and multi-hop native `ToolCall` execution (`read_file`, `list_dir`, `search_code`,
 surgical `edit_file`, `write_file`, `run_shell`, `check_health`).
 """
@@ -26,13 +26,16 @@ from ai.modes import OrbitMode, OutputBudgetError, PromptBudgetError, estimated_
 from ai.provider_runtime import PROVIDER_RUNTIME, ProviderRuntime
 from ai.providers import (
     DEFAULT_GEMINI_MODEL,
+    DEFAULT_OPENAI_MODEL,
     ProviderTurnResult,
     ToolSpec,
     call_gemini,
     call_groq,
     call_ollama,
+    call_openai,
     create_gemini_client,
     create_groq_client,
+    create_openai_client,
     normalize_gemini_model,
 )
 from ai.query_intent import QueryIntent, classify_query
@@ -155,6 +158,18 @@ class AgentPlanner(LocalFallbackMixin):
             1,
             int(getattr(self.config, "groq_timeout_seconds", os.getenv("GROQ_TIMEOUT_SECONDS", "30")) or 30),
         )
+        self._openai_key = str(getattr(self.config, "openai_api_key", "") or "").strip()
+        self._openai = None
+        self._openai_setup_error = ""
+        self._openai_model = str(
+            getattr(self.config, "openai_model", DEFAULT_OPENAI_MODEL)
+            or DEFAULT_OPENAI_MODEL
+        ).strip()
+        self._openai_base_url = str(getattr(self.config, "openai_base_url", "") or "").strip().rstrip("/")
+        self._openai_timeout = max(
+            1,
+            int(getattr(self.config, "openai_timeout_seconds", 60) or 60),
+        )
         self._pending_request: str | None = None
         self._execute_mode = False
         self.taint = TaintTracker()
@@ -191,6 +206,15 @@ class AgentPlanner(LocalFallbackMixin):
                 self._groq = create_groq_client(self._groq_key, self._groq_timeout)
             except Exception as exc:
                 self._groq_setup_error = str(exc)
+        if provider == "openai" and self._openai_key and self._openai is None and not self._openai_setup_error:
+            try:
+                self._openai = create_openai_client(
+                    self._openai_key,
+                    self._openai_timeout,
+                    base_url=self._openai_base_url,
+                )
+            except Exception as exc:
+                self._openai_setup_error = str(exc)
 
     def plan(self, user_text: str, *, execute: bool = False) -> AgentAction:
         self._execute_mode = execute
@@ -599,7 +623,7 @@ class AgentPlanner(LocalFallbackMixin):
                         prompt_chars=len(prompt),
                         outcome="rate_limit" if cooldown else "error",
                         error=str(exc),
-                        secrets=(self._groq_key, self._gemini_key),
+                        secrets=(self._openai_key, self._groq_key, self._gemini_key),
                     )
                     if cooldown:
                         retryable.add(provider)
@@ -670,7 +694,13 @@ class AgentPlanner(LocalFallbackMixin):
         return AgentAction.from_payload(extract_json_envelope(turn.text, self.command_names)), errors, provider
 
     def _provider_key(self, provider: str):
+        openai_model_id = (
+            f"{self._openai_base_url}/{self._openai_model}"
+            if self._openai_base_url
+            else self._openai_model
+        )
         credential, model = {
+            "openai": (self._openai_key, openai_model_id),
             "groq": (self._groq_key, self._groq_model),
             "gemini": (
                 self._gemini_key,
@@ -692,7 +722,7 @@ class AgentPlanner(LocalFallbackMixin):
             return AgentAction(
                 action="respond",
                 message=(
-                    "Workspace analysis requires a configured AI model. Configure Gemini, Groq, "
+                    "Workspace analysis requires a configured AI model. Configure OpenAI, Gemini, Groq, "
                     "or Ollama, then ask me to inspect the file again."
                 ),
             )
@@ -883,11 +913,11 @@ class AgentPlanner(LocalFallbackMixin):
         return bool(self._provider_sequence())
 
     def _provider_sequence(self) -> list[str]:
-        valid = {"gemini", "groq", "ollama"}
+        valid = {"openai", "gemini", "groq", "ollama"}
         if self._selected_provider != "auto":
             if self._selected_provider not in valid:
                 raise ValueError(
-                    f"Invalid AI provider '{self._selected_provider}'. Choose auto, gemini, groq, or ollama."
+                    f"Invalid AI provider '{self._selected_provider}'. Choose auto, openai, gemini, groq, or ollama."
                 )
             return [self._selected_provider]
 
@@ -898,6 +928,7 @@ class AgentPlanner(LocalFallbackMixin):
 
     def _provider_is_configured(self, provider: str) -> bool:
         return {
+            "openai": bool(self._openai_key),
             "gemini": bool(self._gemini_key),
             "groq": bool(self._groq_key),
             "ollama": bool(self._ollama_model),
@@ -917,6 +948,23 @@ class AgentPlanner(LocalFallbackMixin):
         self._ensure_provider(provider)
         tokens = max_output_tokens or self.mode.output_tokens
         budget_msg = self._output_budget_message()
+        if provider == "openai":
+            return call_openai(
+                self._openai,
+                api_key=self._openai_key,
+                model=self._openai_model,
+                prompt=prompt,
+                conversation=conversation,
+                max_output_tokens=tokens,
+                compact_prompt=self.mode.compact_prompt,
+                tools=tools,
+                messages=messages,
+                record_headers=lambda hdrs: self.provider_runtime.record_headers(
+                    self._provider_key("openai"), hdrs
+                ),
+                output_budget_message=budget_msg,
+                setup_error=self._openai_setup_error,
+            )
         if provider == "gemini":
             return call_gemini(
                 self._gemini,
@@ -983,6 +1031,13 @@ class AgentPlanner(LocalFallbackMixin):
             provider, prompt, conversation=conversation, max_output_tokens=max_output_tokens
         )
         return turn.text
+
+    def _call_openai(
+        self, prompt: str, *, conversation: bool = False, max_output_tokens: int | None = None
+    ) -> str:
+        return self._call_provider_turn(
+            "openai", prompt, conversation=conversation, max_output_tokens=max_output_tokens
+        ).text
 
     def _call_gemini(
         self, prompt: str, *, conversation: bool = False, max_output_tokens: int | None = None

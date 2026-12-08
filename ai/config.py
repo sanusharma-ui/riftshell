@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ai.modes import OrbitMode, default_modes, modes_from_env
-from ai.providers.base import DEFAULT_GEMINI_MODEL, normalize_gemini_model
+from ai.providers.base import DEFAULT_GEMINI_MODEL, DEFAULT_OPENAI_MODEL, normalize_gemini_model
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_WORKSPACE_ROOT = Path.home() if getattr(sys, "frozen", False) else PROJECT_ROOT
@@ -60,7 +60,7 @@ def _parse_user_ids(value: str | None) -> set[int]:
     return result
 
 
-VALID_AI_PROVIDERS = ("groq", "gemini", "ollama")
+VALID_AI_PROVIDERS = ("openai", "groq", "gemini", "ollama")
 
 
 def _parse_provider(value: str | None) -> str:
@@ -109,6 +109,10 @@ class AIConfig:
     command_output_limit: int
     orbit_mode: OrbitMode = field(default_factory=OrbitMode)
     orbit_modes: tuple[OrbitMode, ...] = field(default_factory=default_modes)
+    openai_api_key: str = ""
+    openai_model: str = DEFAULT_OPENAI_MODEL
+    openai_base_url: str = ""
+    openai_timeout_seconds: int = 60
 
     @classmethod
     def from_env(cls) -> AIConfig:
@@ -128,6 +132,17 @@ class AIConfig:
         if raw_ollama_url.startswith("http://") and "ngrok" in raw_ollama_url.lower():
             raw_ollama_url = "https://" + raw_ollama_url[len("http://"):]
 
+        openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+        openai_model = os.getenv("OPENAI_MODEL", DEFAULT_OPENAI_MODEL).strip() or DEFAULT_OPENAI_MODEL
+        raw_openai_url = (os.getenv("OPENAI_BASE_URL") or "").strip().rstrip("/")
+        if raw_openai_url and not (raw_openai_url.startswith("http://") or raw_openai_url.startswith("https://")):
+            raw_openai_url = f"https://{raw_openai_url}"
+
+        raw_order = os.getenv("AI_PROVIDER_ORDER")
+        provider_order = _parse_provider_order(raw_order)
+        if openai_key and not (raw_order or "").strip() and "openai" not in provider_order:
+            provider_order = ("openai", *provider_order)
+
         return cls(
             orbit_modes=modes,
             orbit_mode=mode,
@@ -142,8 +157,12 @@ class AIConfig:
             groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
             groq_model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip(),
             groq_timeout_seconds=_parse_int(os.getenv("GROQ_TIMEOUT_SECONDS"), 30, minimum=1),
+            openai_api_key=openai_key,
+            openai_model=openai_model,
+            openai_base_url=raw_openai_url,
+            openai_timeout_seconds=_parse_int(os.getenv("OPENAI_TIMEOUT_SECONDS"), 60, minimum=1),
             ai_provider=_parse_provider(os.getenv("AI_PROVIDER")),
-            ai_provider_order=_parse_provider_order(os.getenv("AI_PROVIDER_ORDER")),
+            ai_provider_order=provider_order,
             ollama_base_url=raw_ollama_url,
             ollama_model=os.getenv("OLLAMA_MODEL", "").strip(),
             ollama_timeout_seconds=_parse_int(os.getenv("OLLAMA_TIMEOUT_SECONDS"), 120, minimum=1),
@@ -157,7 +176,9 @@ class AIConfig:
         problems = []
         if not self.telegram_bot_token:
             problems.append("TELEGRAM_BOT_TOKEN is missing")
-        if self.ai_provider == "gemini" and not self.gemini_api_key:
+        if self.ai_provider == "openai" and not self.openai_api_key:
+            problems.append("AI_PROVIDER is openai but OPENAI_API_KEY is missing")
+        elif self.ai_provider == "gemini" and not self.gemini_api_key:
             problems.append("AI_PROVIDER is gemini but GEMINI_API_KEY is missing")
         elif self.ai_provider == "groq" and not self.groq_api_key:
             problems.append("AI_PROVIDER is groq but GROQ_API_KEY is missing")
@@ -165,6 +186,7 @@ class AIConfig:
             problems.append("AI_PROVIDER is ollama but OLLAMA_MODEL is missing")
         elif self.ai_provider == "auto":
             configured = {
+                "openai": bool(self.openai_api_key),
                 "gemini": bool(self.gemini_api_key),
                 "groq": bool(self.groq_api_key),
                 "ollama": bool(self.ollama_model),

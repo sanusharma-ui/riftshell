@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 
 _REASONING_MODEL_RE = re.compile(
-    r"(?:qwen3|qwq|deepseek-r1|r1:|o1|o3|o4|thinking|reasoner|gpt-oss)",
+    r"(?:qwen3|qwq|deepseek-r1|r1:|o1|o3|o4|gpt-5|thinking|reasoner|gpt-oss)",
     re.IGNORECASE,
 )
 _MODEL_SIZE_B_RE = re.compile(r"[:\-_](\d+(?:\.\d+)?)b\b", re.IGNORECASE)
@@ -59,6 +59,8 @@ class ModelProfile:
 def _extract_model_name(planner, provider: str) -> str:
     config = getattr(planner, "config", None)
     if config is not None:
+        if provider == "openai":
+            return str(getattr(config, "openai_model", "") or "")
         if provider == "ollama":
             return str(getattr(config, "ollama_model", "") or "")
         if provider == "gemini":

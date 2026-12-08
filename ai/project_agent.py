@@ -731,7 +731,7 @@ class ProjectAgent:
         except ValueError as exc:
             raise AgentError(str(exc)) from exc
         if not providers:
-            raise AgentError("No AI provider is configured. Open Settings (Ctrl+,) and add Groq, Gemini or Ollama.")
+            raise AgentError("No AI provider is configured. Open Settings (Ctrl+,) and add OpenAI, Groq, Gemini or Ollama.")
         errors: list[str] = []
         try:
             supports_think = "think" in inspect.signature(planner._call_provider_turn).parameters

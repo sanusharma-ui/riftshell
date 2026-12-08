@@ -125,7 +125,7 @@ class RiskClassifier:
             word in args_lower
             for word in [
                 "whitelist", "telegram_token", "allowed_users", "telegram_allowed_user_ids",
-                "safety_policy", "api_key", "groq_api_key", "gemini_api_key", "telegram_bot_token",
+                "safety_policy", "api_key", "openai_api_key", "groq_api_key", "gemini_api_key", "telegram_bot_token",
             ]
         ):
             return self._tier2("Security configuration change requires confirmation")

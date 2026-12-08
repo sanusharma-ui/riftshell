@@ -28,7 +28,7 @@ def _discover_all_configured(planner) -> list[str]:
 
     check_fn = getattr(planner, "_provider_is_configured", None)
     if callable(check_fn):
-        for candidate in ("groq", "gemini", "ollama"):
+        for candidate in ("openai", "groq", "gemini", "ollama"):
             try:
                 if check_fn(candidate) and candidate not in found:
                     found.append(candidate)
@@ -37,6 +37,8 @@ def _discover_all_configured(planner) -> list[str]:
     else:
         cfg = getattr(planner, "config", None)
         if cfg is not None:
+            if getattr(cfg, "openai_api_key", "") and "openai" not in found:
+                found.append("openai")
             if getattr(cfg, "groq_api_key", "") and "groq" not in found:
                 found.append("groq")
             if getattr(cfg, "gemini_api_key", "") and "gemini" not in found:
@@ -66,7 +68,7 @@ def select_phase_providers(
         return list(planner._provider_sequence())
 
     has_local = "ollama" in configured
-    cloud = [p for p in ("groq", "gemini") if p in configured]
+    cloud = [p for p in ("openai", "groq", "gemini") if p in configured]
     if not (has_local and cloud):
         # Only one tier is configured; fall back to standard sticky order
         if sticky_provider and sticky_provider in configured:

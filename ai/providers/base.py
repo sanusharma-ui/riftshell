@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_OPENAI_MODEL = "gpt-4.1"
 
 _LEGACY_GEMINI_PREFIXES = ("gemini-1.5", "gemini-2.0", "gemini-2.5")
 

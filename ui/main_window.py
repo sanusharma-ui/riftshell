@@ -157,17 +157,20 @@ class MainWindow(QMainWindow):
             defaults = (
                 ai.ai_provider, ai.groq_model, ai.ollama_base_url, ai.ollama_model,
                 str(ai.workspace_root), ai.allow_outside_workspace,
+                ai.openai_model, ai.openai_base_url,
             )
         except ValueError:
             defaults = (
                 "auto", "llama-3.3-70b-versatile", "http://127.0.0.1:11434", "",
-                str(Path.home()), False,
+                str(Path.home()), False, "gpt-4.1", "",
             )
         ollama_url = self.settings.value("ai/ollama_base_url", defaults[2], type=str)
         default_source = "colab" if "ngrok" in str(ollama_url).lower() else "local"
         ollama_source = self.settings.value("ai/ollama_source", default_source, type=str)
         return {
             "ai_provider": self.settings.value("ai/provider", defaults[0], type=str),
+            "openai_model": self.settings.value("ai/openai_model", defaults[6], type=str),
+            "openai_base_url": self.settings.value("ai/openai_base_url", defaults[7], type=str),
             "groq_model": self.settings.value("ai/groq_model", defaults[1], type=str),
             "ollama_source": ollama_source,
             "ollama_base_url": ollama_url,
@@ -1002,7 +1005,8 @@ class MainWindow(QMainWindow):
         self.preferences = preferences
         for key, value in preferences.items():
             if key in {
-                "ai_provider", "groq_model", "ollama_source", "ollama_base_url",
+                "ai_provider", "openai_model", "openai_base_url",
+                "groq_model", "ollama_source", "ollama_base_url",
                 "ollama_colab_url", "ollama_local_url", "ollama_model",
                 "workspace_root", "allow_outside_workspace",
             }:

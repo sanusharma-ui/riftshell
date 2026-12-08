@@ -399,6 +399,7 @@ class SlashCommandRouter:
             edge_status = "OPTIONAL DEPS MISSING (onnxruntime / tokenizers)"
 
         # 4. AI Provider & SDK Readiness (never expose secret values!)
+        has_openai_sdk = bool(importlib.util.find_spec("openai"))
         has_modern_genai = bool(importlib.util.find_spec("google.genai"))
         has_groq_sdk = bool(importlib.util.find_spec("groq"))
         provider_summary = "unconfigured"
@@ -407,6 +408,8 @@ class SlashCommandRouter:
             from ai.desktop_settings import load_desktop_config
 
             cfg = load_desktop_config()
+            if getattr(cfg, "openai_api_key", "") and has_openai_sdk:
+                configured_backends.append(f"OpenAI ({getattr(cfg, 'openai_model', 'gpt-4.1')})")
             if cfg.groq_api_key and has_groq_sdk:
                 configured_backends.append(f"Groq ({cfg.groq_model})")
             if cfg.gemini_api_key and has_modern_genai:
@@ -420,7 +423,7 @@ class SlashCommandRouter:
                 else f"mode={cfg.ai_provider} | NO CREDENTIALS CONFIGURED"
             )
             if not configured_backends:
-                issues.append("No AI provider key/model configured (open Ctrl+, Settings to add Groq, Gemini, or Ollama).")
+                issues.append("No AI provider key/model configured (open Ctrl+, Settings to add OpenAI, Groq, Gemini, or Ollama).")
         except Exception as exc:
             provider_summary = f"config warning ({exc})"
 

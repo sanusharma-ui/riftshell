@@ -519,7 +519,7 @@ class LocalFallbackMixin:
             message=(
                 "I can help with the built-in RiftShell workspace requests locally. "
                 "For broader reasoning and more complex phrasing, open Workspace Settings "
-                "(Ctrl+,) to add a Groq or Gemini API key, or select a local Ollama model. "
+                "(Ctrl+,) to add an OpenAI, Groq, or Gemini API key, or select a local Ollama model. "
                 "You can also use the Command Explorer to browse every available command."
             ),
         )

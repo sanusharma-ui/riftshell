@@ -42,6 +42,7 @@ def resolve_active_workspace_root(
 
 SERVICE = "RiftShell Orbit"
 ACCOUNTS = {
+    "openai": "openai_api_key",
     "groq": "groq_api_key",
     "gemini": "gemini_api_key",
     "telegram": "telegram_bot_token",
@@ -98,7 +99,7 @@ def load_desktop_config() -> AIConfig:
         return config
 
     provider = settings.value("ai/provider", config.ai_provider, type=str)
-    if provider not in {"auto", "groq", "gemini", "ollama"}:
+    if provider not in {"auto", "openai", "groq", "gemini", "ollama"}:
         provider = "auto"
     store = credential_store() if provider != "ollama" else None
     telegram_token = config.telegram_bot_token
@@ -106,6 +107,19 @@ def load_desktop_config() -> AIConfig:
         telegram_store = credential_store()
         telegram_token = telegram_store.get_password(SERVICE, ACCOUNTS["telegram"]) or telegram_token
     allowed_ids = _parse_ids(settings.value("controls/telegram_allowed_user_ids", "", type=str))
+    cfg_openai_key = getattr(config, "openai_api_key", "")
+    cfg_openai_model = getattr(config, "openai_model", "gpt-4.1")
+    cfg_openai_base_url = getattr(config, "openai_base_url", "")
+    keyring_openai_key = (store.get_password(SERVICE, ACCOUNTS["openai"]) or "") if store else ""
+    openai_key = keyring_openai_key or cfg_openai_key
+    openai_base_url = settings.value("ai/openai_base_url", cfg_openai_base_url, type=str).strip().rstrip("/")
+    if openai_base_url and not (openai_base_url.startswith("http://") or openai_base_url.startswith("https://")):
+        openai_base_url = f"https://{openai_base_url}"
+    provider_order = config.ai_provider_order
+    if openai_key and "openai" not in provider_order and (
+        bool(keyring_openai_key) or not os.getenv("AI_PROVIDER_ORDER", "").strip()
+    ):
+        provider_order = ("openai", *provider_order)
     return replace(
         config,
         telegram_bot_token=telegram_token,
@@ -116,6 +130,10 @@ def load_desktop_config() -> AIConfig:
             type=bool,
         ),
         ai_provider=provider,
+        ai_provider_order=provider_order,
+        openai_api_key=openai_key,
+        openai_model=settings.value("ai/openai_model", cfg_openai_model, type=str).strip() or cfg_openai_model,
+        openai_base_url=openai_base_url,
         groq_api_key=(store.get_password(SERVICE, ACCOUNTS["groq"]) or config.groq_api_key) if store else "",
         gemini_api_key=(store.get_password(SERVICE, ACCOUNTS["gemini"]) or config.gemini_api_key) if store else "",
         groq_model=settings.value("ai/groq_model", config.groq_model, type=str).strip() or config.groq_model,

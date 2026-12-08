@@ -45,8 +45,11 @@ class PreferencesDialog(QDialog):
         self.restore.setChecked(preferences["restore_history"])
         self.provider = QComboBox()
         for label, value in (
-            ("Auto (configured order)", "auto"), ("Groq", "groq"),
-            ("Gemini", "gemini"), ("Ollama (Local / Colab)", "ollama"),
+            ("Auto (configured order)", "auto"),
+            ("OpenAI", "openai"),
+            ("Groq", "groq"),
+            ("Gemini", "gemini"),
+            ("Ollama (Local / Colab)", "ollama"),
         ):
             self.provider.addItem(label, value)
         self.provider.setCurrentIndex(max(0, self.provider.findData(preferences.get("ai_provider", "auto"))))
@@ -56,6 +59,14 @@ class PreferencesDialog(QDialog):
         if not saved_source:
             saved_source = "colab" if "ngrok" in initial_ollama_url.lower() else "local"
 
+        self.openai_key = QLineEdit()
+        self.openai_key.setEchoMode(QLineEdit.Password)
+        self.openai_key.setPlaceholderText("Leave blank to keep saved key")
+        self.openai_remove = QCheckBox("Remove saved OpenAI key")
+        self.openai_model = QLineEdit(preferences.get("openai_model", "gpt-4.1"))
+        self.openai_model.setPlaceholderText("e.g. gpt-4.1, gpt-4o, o4-mini")
+        self.openai_base_url = QLineEdit(preferences.get("openai_base_url", ""))
+        self.openai_base_url.setPlaceholderText("Optional custom base URL (leave blank for api.openai.com)")
         self.groq_key = QLineEdit()
         self.groq_key.setEchoMode(QLineEdit.Password)
         self.groq_key.setPlaceholderText("Leave blank to keep saved key")
@@ -120,6 +131,10 @@ class PreferencesDialog(QDialog):
         form.addRow("Safety policy", self.confirm)
         form.addRow("Session history", self.restore)
         form.addRow("AI provider", self.provider)
+        form.addRow("OpenAI API key", self.openai_key)
+        form.addRow("", self.openai_remove)
+        form.addRow("OpenAI model", self.openai_model)
+        form.addRow("OpenAI base URL", self.openai_base_url)
         form.addRow("Groq API key", self.groq_key)
         form.addRow("", self.groq_remove)
         form.addRow("Groq model", self.groq_model)
@@ -266,8 +281,20 @@ class PreferencesDialog(QDialog):
                 self.ollama_model.setFocus()
                 return
 
+        openai_base_url = self.openai_base_url.text().strip().rstrip("/")
+        if openai_base_url and not (openai_base_url.startswith("http://") or openai_base_url.startswith("https://")):
+            openai_base_url = f"https://{openai_base_url}"
+            self.openai_base_url.setText(openai_base_url)
+        if openai_base_url:
+            parsed_oai = urlparse(openai_base_url)
+            if parsed_oai.scheme not in {"http", "https"} or not parsed_oai.hostname:
+                msg_box.warning(self, "OpenAI base URL", "Use a valid HTTP or HTTPS base URL, or leave it blank.")
+                self.openai_base_url.setFocus()
+                return
+
         try:
             for name, field, remove in (
+                ("openai", self.openai_key, self.openai_remove),
                 ("groq", self.groq_key, self.groq_remove),
                 ("gemini", self.gemini_key, self.gemini_remove),
             ):
@@ -280,9 +307,14 @@ class PreferencesDialog(QDialog):
             elif telegram_token:
                 save_telegram_token(telegram_token)
             env_config = AIConfig.from_env()
-            env_key = env_config.groq_api_key if provider == "groq" else env_config.gemini_api_key
-            if provider in {"groq", "gemini"} and not (saved_key_exists(provider) or env_key):
-                msg_box.warning(self, "API key required", f"Enter a {provider.title()} API key.")
+            env_key = {
+                "openai": env_config.openai_api_key,
+                "groq": env_config.groq_api_key,
+                "gemini": env_config.gemini_api_key,
+            }.get(provider, "")
+            if provider in {"openai", "groq", "gemini"} and not (saved_key_exists(provider) or env_key):
+                label = "OpenAI" if provider == "openai" else provider.title()
+                msg_box.warning(self, "API key required", f"Enter a {label} API key.")
                 return
         except Exception as exc:
             msg_box.warning(self, "Credential storage", f"Could not save the API key: {exc}")
@@ -292,7 +324,10 @@ class PreferencesDialog(QDialog):
             "theme": self.theme.currentData(), "font_family": self.font.currentText(),
             "font_size": self.font_size.value(), "confirm_risky": self.confirm.isChecked(),
             "restore_history": self.restore.isChecked(),
-            "ai_provider": provider, "groq_model": self.groq_model.text().strip(),
+            "ai_provider": provider,
+            "openai_model": self.openai_model.text().strip() or "gpt-4.1",
+            "openai_base_url": openai_base_url,
+            "groq_model": self.groq_model.text().strip(),
             "ollama_source": ollama_source,
             "ollama_base_url": url,
             "ollama_colab_url": self.colab_url.text().strip(),
