@@ -14,18 +14,19 @@ import hashlib
 import html as html_lib
 import ipaddress
 import json
-from pathlib import Path, PurePosixPath
 import re
-from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 from ai.actions import AgentAction, FileWrite
 from ai.providers.base import ToolCall, ToolSpec
 from ai.security.taint import TaintTracker
+from ai.tool_contracts import validate_arguments
 from ai.workspace_reader import BINARY_SUFFIXES, IGNORED_DIRECTORIES
 
 SENSITIVE_FILENAMES: frozenset[str] = frozenset(
@@ -371,6 +372,45 @@ CORE_TOOL_SPECS: tuple[ToolSpec, ...] = (
 )
 
 
+def _constrain_tool_schemas() -> None:
+    """Publish the same limits that the executor validates before dispatch."""
+    limits = {
+        "read_file": {"start_line": (1, None), "end_line": (1, None)},
+        "read_symbol": {"max_lines": (20, 400)},
+        "find_symbol": {"limit": (1, 60)},
+        "repo_map": {"max_chars": (1000, 20000)},
+        "list_dir": {"max_entries": (1, 250)},
+        "glob_files": {"max_results": (1, 400)},
+        "search_code": {"context_lines": (0, 5), "max_results": (1, 200)},
+        "web_fetch": {"max_chars": (500, 40000)},
+        "check_task": {"tail_lines": (1, 200), "wait_seconds": (0, 10)},
+    }
+    allow_empty = {"content", "old_text", "new_text", "text", "explanation", "goal", "label"}
+
+    def constrain(schema):
+        if schema.get("type") == "object":
+            schema["additionalProperties"] = False
+            for name, child in schema.get("properties", {}).items():
+                if child.get("type") == "string" and name not in allow_empty:
+                    child["minLength"] = 1
+                constrain(child)
+        if schema.get("type") == "array":
+            schema.update(minItems=1, maxItems=25)
+            constrain(schema["items"])
+
+    for spec in CORE_TOOL_SPECS:
+        constrain(spec.parameters)
+        for name, (minimum, maximum) in limits.get(spec.name, {}).items():
+            prop = spec.parameters["properties"][name]
+            prop["minimum"] = minimum
+            if maximum is not None:
+                prop["maximum"] = maximum
+
+
+_constrain_tool_schemas()
+_CORE_SPECS_BY_NAME = {spec.name: spec for spec in CORE_TOOL_SPECS}
+
+
 @dataclass(frozen=True)
 class ToolStepOutcome:
     """Outcome of processing one structured `ToolCall`."""
@@ -378,6 +418,14 @@ class ToolStepOutcome:
     observation: str = ""
     proposed_action: AgentAction | None = None
     recoverable_error: bool = False
+    error_code: str = ""
+    data: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def status(self) -> str:
+        if self.recoverable_error:
+            return "error"
+        return "proposed" if self.proposed_action is not None else "success"
 
 
 def get_tool_specs(workspace_root: Path | str | None) -> tuple[ToolSpec, ...]:
@@ -482,12 +530,11 @@ class WorkspaceToolExecutor:
 
     def _stage_file(self, target: Path, content: str) -> None:
         resolved = target.resolve(strict=False)
+        if resolved.exists() and not resolved.is_file():
+            raise IsADirectoryError("The write target is not a file. Choose a file path.")
         if resolved not in self.original_files:
             if resolved.exists() and resolved.is_file():
-                try:
-                    self.original_files[resolved] = resolved.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    self.original_files[resolved] = ""
+                self.original_files[resolved] = resolved.read_text(encoding="utf-8")
             else:
                 self.original_files[resolved] = None
         self.staged_files[resolved] = content
@@ -562,8 +609,54 @@ class WorkspaceToolExecutor:
         return resolved, ""
 
     def execute_call(self, call: ToolCall) -> ToolStepOutcome:
-        name = (call.name or "").strip().lower()
-        args = call.arguments or {}
+        """Reject malformed input before side effects; keep errors in the tool loop."""
+        if not isinstance(call.name, str) or not call.name.strip():
+            return ToolStepOutcome("Tool name must be a non-empty string.", recoverable_error=True, error_code="invalid_arguments")
+        name = call.name.strip().lower()
+        spec = _CORE_SPECS_BY_NAME.get(name)
+        if spec is None and not name.startswith("mcp__"):
+            return ToolStepOutcome(
+                observation=f"Unknown tool '{name}'. Available tools: {', '.join(_CORE_SPECS_BY_NAME)}.",
+                recoverable_error=True, error_code="unknown_tool",
+            )
+        schema = spec.parameters if spec else {"type": "object"}
+        error = validate_arguments(call.arguments, schema)
+        if not error and name == "read_file" and "end_line" in call.arguments:
+            if call.arguments["end_line"] < call.arguments.get("start_line", 1):
+                error = "arguments.end_line must be greater than or equal to start_line."
+        if error:
+            return ToolStepOutcome(
+                observation=f"Invalid arguments for {name}: {error} Correct the arguments and retry. Nothing executed.",
+                recoverable_error=True, error_code="invalid_arguments",
+            )
+        try:
+            result = self._dispatch_call(name, call.arguments)
+        except UnicodeError:
+            return ToolStepOutcome(
+                observation=f"{name} encountered a text encoding error. Confirm the file or response encoding and current state before continuing.",
+                recoverable_error=True, error_code="unsupported_encoding",
+            )
+        except IsADirectoryError:
+            return ToolStepOutcome(
+                observation=f"{name} requires a file target, but the target is a directory. Choose a file path.",
+                recoverable_error=True, error_code="invalid_target",
+            )
+        except (OSError, ValueError, TypeError, OverflowError) as exc:
+            # Execution may have started: never imply a failed effect is safe to retry blindly.
+            return ToolStepOutcome(
+                observation=f"{name} failed ({type(exc).__name__}). Check the target and current state before retrying.",
+                recoverable_error=True, error_code="execution_error",
+            )
+        if result.recoverable_error and not result.error_code:
+            result = replace(result, error_code="tool_error")
+        if result.recoverable_error:
+            result = replace(result, observation=f"[{result.error_code}] {result.observation}")
+        if result.proposed_action is not None:
+            action = result.proposed_action
+            result = replace(result, data={**result.data, "applied": False, "paths": [f.path for f in action.files]})
+        return result
+
+    def _dispatch_call(self, name: str, args: dict[str, Any]) -> ToolStepOutcome:
         if name == "read_file":
             return self._read_file(args)
         if name == "read_symbol":
@@ -603,7 +696,7 @@ class WorkspaceToolExecutor:
         if name.startswith("mcp__"):
             return self._call_mcp(name, args)
         return ToolStepOutcome(
-            observation=f"Unknown tool '{call.name}'. Available tools: {', '.join(s.name for s in CORE_TOOL_SPECS)}.",
+            observation=f"Unknown tool '{name}'. Available tools: {', '.join(s.name for s in CORE_TOOL_SPECS)}.",
             recoverable_error=True,
         )
 
@@ -655,7 +748,7 @@ class WorkspaceToolExecutor:
             if target.suffix.lower() in BINARY_SUFFIXES:
                 return ToolStepOutcome(observation=f"Skipped binary file: {raw_path}", recoverable_error=True)
             try:
-                text = target.read_text(encoding="utf-8", errors="replace")
+                text = target.read_text(encoding="utf-8")
             except OSError as exc:
                 return ToolStepOutcome(observation=f"Could not read {raw_path}: {exc}", recoverable_error=True)
         else:
@@ -664,6 +757,12 @@ class WorkspaceToolExecutor:
         all_lines = text.splitlines()
         total = len(all_lines)
         start = max(1, int(args.get("start_line") or 1))
+        if total and start > total:
+            return ToolStepOutcome(
+                observation=f"Requested start_line {start} exceeds {total} lines. Choose a range within the file.",
+                recoverable_error=True, error_code="invalid_range",
+                data={"path": raw_path, "total_lines": total},
+            )
         default_span = 800 if self.max_file_chars >= 32_000 else 250
         end = min(total, max(start, int(args.get("end_line") or (start + default_span - 1)))) if total else 0
         force_read = bool(args.get("force", False))
@@ -674,22 +773,50 @@ class WorkspaceToolExecutor:
                 observation=(
                     f"[Cached read] `{raw_path}` (lines {start}-{end} of {total}) is unchanged since your "
                     "earlier read in this session. Reuse those contents directly (or pass `force=true`)."
-                )
+                ),
+                data={"path": raw_path, "start_line": start, "end_line": end,
+                      "total_lines": total, "cached": True, "truncated": False,
+                      "next_start_line": end + 1 if end < total else None, "staged": in_memory},
             )
 
         selected = all_lines[start - 1 : end] if total else []
-        numbered = "\n".join(f"{idx:>4} | {line}" for idx, line in enumerate(selected, start=start))
-        if len(numbered) > self.max_file_chars:
-            numbered = numbered[: self.max_file_chars] + "\n... (output truncated to mode file budget)"
+        rendered: list[str] = []
+        used = 0
+        returned_end = start - 1
+        partial_line = False
+        for idx, line in enumerate(selected, start=start):
+            row = f"{idx:>4} | {line}"
+            cost = len(row) + bool(rendered)
+            if used + cost > self.max_file_chars:
+                if not rendered:
+                    rendered.append(row[:self.max_file_chars])
+                    partial_line = True
+                break
+            rendered.append(row)
+            used += cost
+            returned_end = idx
+        numbered = "\n".join(rendered)
+        truncated = bool(selected) and returned_end < end
+        next_line = returned_end + 1 if truncated or end < total else None
+        if truncated:
+            numbered += f"\n... (output truncated; next unread line: {next_line})"
+            if partial_line:
+                numbered += " This line exceeds the file budget; use a narrower symbol or increase the selected file budget."
 
         if self.taint is not None and not in_memory:
             self.taint.observe_workspace_text(raw_path, numbered)
 
-        self._read_cache[cache_key] = content_digest
+        if not truncated:
+            self._read_cache[cache_key] = content_digest
         stage_tag = " [staged in-memory]" if in_memory else ""
-        self._emit("read", f"`{self._rel_display(target)}` lines {start}–{end} of {total}{stage_tag}")
-        header = f"File: {raw_path} (lines {start}-{end} of {total}){stage_tag}"
-        return ToolStepOutcome(observation=f"{header}\n{numbered}")
+        self._emit("read", f"`{self._rel_display(target)}` lines {start}–{max(start, returned_end)} of {total}{stage_tag}")
+        range_label = f"partial line {start}" if partial_line else (f"lines {start}-{returned_end}" if selected else "empty file")
+        header = f"File: {raw_path} ({range_label} of {total}){stage_tag}"
+        return ToolStepOutcome(observation=f"{header}\n{numbered}", data={
+            "path": raw_path, "total_lines": total, "start_line": start,
+            "end_line": returned_end if selected else 0, "truncated": truncated,
+            "next_start_line": next_line, "staged": in_memory,
+        })
 
     def _update_plan(self, args: dict[str, Any]) -> ToolStepOutcome:
         from ai.runtime.compaction import format_plan_checklist
@@ -818,6 +945,10 @@ class WorkspaceToolExecutor:
             if not item.is_file() or _is_sensitive_file(item):
                 continue
             resolved_item = item.resolve(strict=False)
+            if _is_sensitive_file(resolved_item) or (
+                not self.allow_outside_workspace and not _is_relative_to(resolved_item, self.workspace_root)
+            ):
+                continue
             seen_paths.add(resolved_item)
             try:
                 rel = resolved_item.relative_to(target.resolve(strict=False)).as_posix()
@@ -916,6 +1047,10 @@ class WorkspaceToolExecutor:
 
         for file_path in candidates:
             resolved_fp = file_path.resolve(strict=False)
+            if _is_sensitive_file(resolved_fp) or (
+                not self.allow_outside_workspace and not _is_relative_to(resolved_fp, self.workspace_root)
+            ):
+                continue
             seen_paths.add(resolved_fp)
             if resolved_fp in self.staged_files:
                 content = self.staged_files[resolved_fp]
@@ -953,7 +1088,7 @@ class WorkspaceToolExecutor:
         return ToolStepOutcome(observation=f"Search hits ({hit_count}):\n" + "\n".join(hits))
 
     def _run_diagnostic(self, args: dict[str, Any]) -> ToolStepOutcome:
-        from ai.engine.diagnostics import run_diagnostic_check
+        from ai.engine.diagnostics import run_diagnostic_result
 
         check = str(args.get("check", "")).strip()
         target = str(args.get("target", "") or "").strip()
@@ -961,12 +1096,14 @@ class WorkspaceToolExecutor:
             return ToolStepOutcome(observation="run_diagnostic requires 'check' (tests, lint, git_diff, git_status).", recoverable_error=True)
         label = f"`{check}`" + (f" ({target})" if target else "")
         self._emit("step", f"Running diagnostic {label}")
-        output = run_diagnostic_check(self.workspace_root, self._get_repo_index(), check, target=target)
+        result = run_diagnostic_result(self.workspace_root, self._get_repo_index(), check, target=target)
+        output = result.output
         if self.taint is not None:
             self.taint.observe_workspace_text(f"diagnostic:{check}", output)
-        failed = "FAILED" in output or "ISSUES FOUND" in output or "Unsupported diagnostic" in output
+        failed = not result.success
         self._emit("warn" if failed else "ok", f"Diagnostic {label} finished")
-        return ToolStepOutcome(observation=output, recoverable_error=failed)
+        return ToolStepOutcome(observation=output, recoverable_error=failed, error_code=result.error_code,
+                               data={"check": check, "exit_code": result.exit_code, "output": output})
 
     @staticmethod
     def _is_loopback_host(host: str) -> bool:
@@ -1279,7 +1416,7 @@ class WorkspaceToolExecutor:
             existing = self.staged_files[target]
         else:
             try:
-                existing = target.read_text(encoding="utf-8", errors="replace")
+                existing = target.read_text(encoding="utf-8")
             except OSError as exc:
                 return ToolStepOutcome(observation=f"Could not read '{raw_path}': {exc}", recoverable_error=True)
 
@@ -1397,6 +1534,8 @@ class WorkspaceToolExecutor:
                 return ToolStepOutcome(
                     observation=f"[Command: {raw_cmd} | exit_code={rc}]\n{out}",
                     recoverable_error=(rc != 0),
+                    error_code="command_failed" if rc != 0 else "",
+                    data={"command": raw_cmd, "exit_code": rc, "output": out},
                 )
 
             if self.shell_runner is not None and first in self.command_names:
@@ -1414,6 +1553,8 @@ class WorkspaceToolExecutor:
                     return ToolStepOutcome(
                         observation=f"[Command: {raw_cmd} | success={ok}]\n{out or '(no output)'}",
                         recoverable_error=(not ok),
+                        error_code="command_failed" if not ok else "",
+                        data={"command": raw_cmd, "success": bool(ok), "exit_code": None, "output": out},
                     )
 
         return ToolStepOutcome(

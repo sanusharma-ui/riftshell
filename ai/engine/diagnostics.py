@@ -12,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from ai.engine.repo_index import RepoIndex
@@ -60,29 +61,52 @@ def _run_safe(argv: list[str], cwd: Path, *, timeout: int = 25, max_chars: int =
         return 127, f"Diagnostic unavailable: {exc}"
 
 
+@dataclass(frozen=True)
+class DiagnosticResult:
+    output: str
+    exit_code: int | None
+    error_code: str = ""
+
+    @property
+    def success(self) -> bool:
+        return self.exit_code == 0 and not self.error_code
+
+
 def run_diagnostic_check(
+    root: Path, repo_index: RepoIndex, check: str, *, target: str = "", timeout: int = 25,
+) -> str:
+    """Compatibility text interface for existing engine callers."""
+    return run_diagnostic_result(root, repo_index, check, target=target, timeout=timeout).output
+
+
+def run_diagnostic_result(
     root: Path,
     repo_index: RepoIndex,
     check: str,
     *,
     target: str = "",
     timeout: int = 25,
-) -> str:
+) -> DiagnosticResult:
     """Execute one whitelisted read-only diagnostic (`tests`, `lint`, `git_diff`, `git_status`)."""
     kind = (check or "").strip().lower()
     if kind not in ALLOWED_DIAGNOSTIC_CHECKS:
-        return f"Unsupported diagnostic '{check}'. Allowed: {', '.join(sorted(ALLOWED_DIAGNOSTIC_CHECKS))}."
+        return DiagnosticResult(f"Unsupported diagnostic '{check}'. Allowed: {', '.join(sorted(ALLOWED_DIAGNOSTIC_CHECKS))}.", None, "invalid_arguments")
 
     resolved_rel = ""
     if target.strip():
-        cand = repo_index.find_file(target) or target.strip().replace("\\", "/").lstrip("./")
+        raw_target = target.strip().replace("\\", "/")
+        # Validate the caller's path before any fuzzy filename lookup.
+        exact = repo_index.resolve(raw_target)
+        if exact is None:
+            return DiagnosticResult(f"Diagnostic target not found or outside workspace: `{target}`", None, "invalid_target")
+        cand = raw_target if exact.exists() or "/" in raw_target else (repo_index.find_file(raw_target) or raw_target)
         resolved_path = repo_index.resolve(cand)
         if resolved_path is None or not resolved_path.exists():
-            return f"Diagnostic target not found or outside workspace: `{target}`"
+            return DiagnosticResult(f"Diagnostic target not found or outside workspace: `{target}`", None, "invalid_target")
         try:
             resolved_rel = resolved_path.relative_to(root.resolve(strict=False)).as_posix()
         except ValueError:
-            return f"Diagnostic target outside workspace: `{target}`"
+            return DiagnosticResult(f"Diagnostic target outside workspace: `{target}`", None, "invalid_target")
 
     if kind == "tests":
         argv = [sys.executable, "-m", "pytest"]
@@ -91,38 +115,38 @@ def run_diagnostic_check(
         argv.extend(["-q", "--tb=short", "--no-header"])
         rc, out = _run_safe(argv, root, timeout=timeout)
         status = "PASSED" if rc == 0 else ("NO TESTS COLLECTED" if rc == 5 else f"FAILED (exit {rc})")
-        return f"[tests: {status}]\n{out}"
+        return DiagnosticResult(f"[tests: {status}]\n{out}", rc, "command_failed" if rc else "")
 
     if kind == "lint":
         if resolved_rel.endswith((".js", ".mjs", ".cjs")):
             node_bin = shutil.which("node")
             if not node_bin:
-                return "[lint] Node.js is not installed."
+                return DiagnosticResult("[lint] Node.js is not installed.", None, "unavailable")
             rc, out = _run_safe([node_bin, "--check", str(root / resolved_rel)], root, timeout=10)
-            return f"[node --check `{resolved_rel}`: {'OK' if rc == 0 else 'FAILED'}]\n{out}"
+            return DiagnosticResult(f"[node --check `{resolved_rel}`: {'OK' if rc == 0 else 'FAILED'}]\n{out}", rc, "command_failed" if rc else "")
         ruff_bin = shutil.which("ruff")
         if ruff_bin:
             argv = [ruff_bin, "check", "--select", "E9,F63,F7,F82", "--no-fix", resolved_rel or "."]
             rc, out = _run_safe(argv, root, timeout=15)
-            return f"[ruff-bugs: {'OK' if rc == 0 else 'ISSUES FOUND'}]\n{out}"
+            return DiagnosticResult(f"[ruff-bugs: {'OK' if rc == 0 else 'ISSUES FOUND'}]\n{out}", rc, "command_failed" if rc else "")
         argv = [sys.executable, "-m", "compileall", "-q", resolved_rel or "."]
         rc, out = _run_safe(argv, root, timeout=15)
-        return f"[compileall: {'OK' if rc == 0 else 'FAILED'}]\n{out}"
+        return DiagnosticResult(f"[compileall: {'OK' if rc == 0 else 'FAILED'}]\n{out}", rc, "command_failed" if rc else "")
 
     git_bin = shutil.which("git")
     if not git_bin:
-        return "[git] git binary not found."
+        return DiagnosticResult("[git] git binary not found.", None, "unavailable")
 
     if kind == "git_status":
-        _, out = _run_safe([git_bin, "status", "--short"], root, timeout=5)
-        return f"[git status]\n{out}"
+        rc, out = _run_safe([git_bin, "status", "--short"], root, timeout=5)
+        return DiagnosticResult(f"[git status | exit_code={rc}]\n{out}", rc, "command_failed" if rc else "")
 
     # kind == "git_diff"
     argv = [git_bin, "diff"]
     if resolved_rel:
         argv.extend(["--", resolved_rel])
-    _, out = _run_safe(argv, root, timeout=8, max_chars=3600)
-    return f"[git diff{' ' + resolved_rel if resolved_rel else ''}]\n{out}"
+    rc, out = _run_safe(argv, root, timeout=8, max_chars=3600)
+    return DiagnosticResult(f"[git diff{' ' + resolved_rel if resolved_rel else ''} | exit_code={rc}]\n{out}", rc, "command_failed" if rc else "")
 
 
 def _is_within_workspace(candidate: Path, workspace_root: Path) -> bool:
