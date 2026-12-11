@@ -1447,10 +1447,57 @@ class WorkspaceToolExecutor:
                         continue_after_result=cont,
                     )
                 )
+            if norm_count == 0:
+                updated_indent, indent_matches = self._replace_with_uniform_indent(norm_existing, norm_old, norm_new)
+                if indent_matches == 1 and updated_indent is not None:
+                    if "\r\n" in existing:
+                        updated_indent = updated_indent.replace("\n", "\r\n")
+                    self._stage_file(target, updated_indent)
+                    self._emit("patch", f"Staged surgical edit to `{self._rel_display(target)}`")
+                    return ToolStepOutcome(
+                        proposed_action=AgentAction(
+                            action="code_write",
+                            files=[FileWrite(path=raw_path, content=updated_indent)],
+                            message=explanation or f"Prepared surgical update for `{raw_path}`.",
+                            continue_after_result=cont,
+                        )
+                    )
+                if indent_matches > 1:
+                    return ToolStepOutcome(
+                        observation=(
+                            f"`old_text` matched {indent_matches} locations in `{raw_path}` when ignoring leading indentation. "
+                            "Include 2-3 surrounding unchanged lines in `old_text` and `new_text` so the match is unique."
+                        ),
+                        recoverable_error=True,
+                    )
+                updated_trim, trim_matches = self._replace_with_trimmed_lines(norm_existing, norm_old, norm_new)
+                if trim_matches == 1 and updated_trim is not None:
+                    if "\r\n" in existing:
+                        updated_trim = updated_trim.replace("\n", "\r\n")
+                    self._stage_file(target, updated_trim)
+                    self._emit("patch", f"Staged surgical edit to `{self._rel_display(target)}`")
+                    return ToolStepOutcome(
+                        proposed_action=AgentAction(
+                            action="code_write",
+                            files=[FileWrite(path=raw_path, content=updated_trim)],
+                            message=explanation or f"Prepared surgical update for `{raw_path}`.",
+                            continue_after_result=cont,
+                        )
+                    )
+                if trim_matches > 1:
+                    return ToolStepOutcome(
+                        observation=(
+                            f"`old_text` matched {trim_matches} locations in `{raw_path}` when ignoring per-line whitespace. "
+                            "Include 2-3 surrounding unchanged lines in `old_text` and `new_text` so the match is unique."
+                        ),
+                        recoverable_error=True,
+                    )
+            hint = self._closest_match_hint(norm_existing, norm_old)
             return ToolStepOutcome(
                 observation=(
                     f"`old_text` did not match `{raw_path}` verbatim. "
                     "Call `read_file` on the target lines first to get exact indentation and context."
+                    + (f"\n\nClosest lines in `{raw_path}`:\n{hint}" if hint else "")
                 ),
                 recoverable_error=True,
             )
@@ -1475,6 +1522,191 @@ class WorkspaceToolExecutor:
                 continue_after_result=cont,
             )
         )
+
+    @staticmethod
+    def _common_leading_ws(lines: list[str]) -> str | None:
+        """Return the common leading whitespace prefix across non-empty lines, or None if mixed."""
+        indents: list[str] = []
+        for line in lines:
+            if not line.strip():
+                continue
+            ws_len = len(line) - len(line.lstrip(" \t"))
+            indents.append(line[:ws_len])
+        if not indents:
+            return ""
+        prefix = indents[0]
+        for ind in indents[1:]:
+            i = 0
+            limit = min(len(prefix), len(ind))
+            while i < limit and prefix[i] == ind[i]:
+                i += 1
+            prefix = prefix[:i]
+        return prefix
+
+    @classmethod
+    def _replace_with_uniform_indent(
+        cls,
+        norm_existing: str,
+        norm_old: str,
+        norm_new: str,
+    ) -> tuple[str | None, int]:
+        """Match a block uniquely when only a uniform leading indentation offset differs, preserving file indent."""
+        old_lines = norm_old.splitlines()
+        if not old_lines or not any(line.strip() for line in old_lines):
+            return None, 0
+        old_prefix = cls._common_leading_ws(old_lines) or ""
+        old_dedented = [
+            (line[len(old_prefix) :] if line.strip() else "")
+            for line in old_lines
+        ]
+
+        file_lines = norm_existing.splitlines(keepends=True)
+        n = len(old_lines)
+        if len(file_lines) < n:
+            return None, 0
+
+        matches: list[tuple[int, str]] = []
+        for start in range(len(file_lines) - n + 1):
+            window_raw = [ln.rstrip("\n") for ln in file_lines[start : start + n]]
+            win_prefix = cls._common_leading_ws(window_raw) or ""
+            win_dedented = [
+                (ln[len(win_prefix) :] if ln.strip() else "")
+                for ln in window_raw
+            ]
+            if win_dedented == old_dedented:
+                matches.append((start, win_prefix))
+
+        if len(matches) != 1:
+            return None, len(matches)
+
+        start_idx, file_prefix = matches[0]
+        had_trailing_nl = file_lines[start_idx + n - 1].endswith("\n")
+        if norm_new == "":
+            replacement_lines: list[str] = []
+        else:
+            new_lines = norm_new.splitlines()
+            if old_prefix and all((not ln.strip()) or ln.startswith(old_prefix) for ln in new_lines):
+                new_strip_prefix = old_prefix
+            else:
+                new_strip_prefix = cls._common_leading_ws(new_lines) or ""
+            reindented = [
+                (file_prefix + ln[len(new_strip_prefix) :] if ln.strip() else "")
+                for ln in new_lines
+            ]
+            replacement_lines = [ln + "\n" for ln in reindented]
+            if replacement_lines and not had_trailing_nl:
+                replacement_lines[-1] = replacement_lines[-1][:-1]
+
+        updated_lines = file_lines[:start_idx] + replacement_lines + file_lines[start_idx + n :]
+        return "".join(updated_lines), 1
+
+    @classmethod
+    def _replace_with_trimmed_lines(
+        cls,
+        norm_existing: str,
+        norm_old: str,
+        norm_new: str,
+    ) -> tuple[str | None, int]:
+        """Match a multi-line block uniquely when only per-line leading/trailing whitespace or blank lines drifted."""
+        old_lines = norm_old.splitlines()
+        old_non_empty = [ln.strip() for ln in old_lines if ln.strip()]
+        if len(old_non_empty) < 2:
+            return None, 0
+
+        file_lines = norm_existing.splitlines(keepends=True)
+        n = len(old_lines)
+        matches: list[tuple[int, int]] = []
+
+        # Pass A: exact line count, comparing `.strip()` on each line
+        if len(file_lines) >= n:
+            old_trimmed = [ln.strip() for ln in old_lines]
+            for start in range(len(file_lines) - n + 1):
+                if [ln.strip() for ln in file_lines[start : start + n]] == old_trimmed:
+                    matches.append((start, start + n))
+
+        # Pass B: blank-line-tolerant match for larger blocks (>= 4 non-empty lines)
+        if not matches and len(old_non_empty) >= 4:
+            max_span = len(old_lines) + 6
+            first_tok = old_non_empty[0]
+            for start in range(len(file_lines)):
+                if file_lines[start].strip() != first_tok:
+                    continue
+                collected: list[str] = []
+                end = start
+                limit = min(len(file_lines), start + max_span)
+                while end < limit and len(collected) < len(old_non_empty):
+                    stripped = file_lines[end].strip()
+                    if stripped:
+                        if stripped != old_non_empty[len(collected)]:
+                            break
+                        collected.append(stripped)
+                    end += 1
+                if len(collected) == len(old_non_empty):
+                    matches.append((start, end))
+
+        if len(matches) != 1:
+            return None, len(matches)
+
+        start_idx, end_idx = matches[0]
+        matched_slice = file_lines[start_idx:end_idx]
+        first_file_line = next((ln for ln in matched_slice if ln.strip()), "")
+        file_prefix = first_file_line[: len(first_file_line) - len(first_file_line.lstrip(" \t"))]
+        had_trailing_nl = matched_slice[-1].endswith("\n")
+
+        if norm_new == "":
+            replacement_lines: list[str] = []
+        else:
+            new_lines = norm_new.splitlines()
+            new_strip_prefix = cls._common_leading_ws(new_lines) or ""
+            reindented = [
+                (file_prefix + ln[len(new_strip_prefix) :] if ln.strip() else "")
+                for ln in new_lines
+            ]
+            replacement_lines = [ln + "\n" for ln in reindented]
+            if replacement_lines and not had_trailing_nl:
+                replacement_lines[-1] = replacement_lines[-1][:-1]
+
+        updated_lines = file_lines[:start_idx] + replacement_lines + file_lines[end_idx:]
+        return "".join(updated_lines), 1
+
+    @staticmethod
+    def _closest_match_hint(norm_existing: str, norm_old: str) -> str:
+        """Pinpoint the exact first differing line between `old_text` and the file, with surrounding context."""
+        old_lines = [ln for ln in norm_old.splitlines() if ln.strip()]
+        anchor = next((ln.strip() for ln in old_lines if len(ln.strip()) >= 6), "")
+        if not anchor:
+            return ""
+        file_lines = norm_existing.splitlines()
+        anchor_low = anchor.lower()
+        hit_idx = next((i for i, ln in enumerate(file_lines) if anchor_low in ln.lower()), None)
+        if hit_idx is None:
+            return ""
+
+        # Walk non-empty lines starting at hit_idx to find the exact first mismatched line
+        mismatch_note = ""
+        focus_idx = hit_idx
+        f_idx = hit_idx
+        for expected_ln in old_lines:
+            while f_idx < len(file_lines) and not file_lines[f_idx].strip():
+                f_idx += 1
+            if f_idx >= len(file_lines):
+                mismatch_note = f"Reached EOF while looking for `{expected_ln.strip()[:80]}`.\n"
+                focus_idx = max(0, len(file_lines) - 1)
+                break
+            if file_lines[f_idx].strip() != expected_ln.strip():
+                mismatch_note = (
+                    f"First differing line is line {f_idx + 1}:\n"
+                    f"  file has    : {file_lines[f_idx].strip()[:120]}\n"
+                    f"  old_text had: {expected_ln.strip()[:120]}\n"
+                )
+                focus_idx = f_idx
+                break
+            f_idx += 1
+
+        lo = max(0, focus_idx - 2)
+        hi = min(len(file_lines), focus_idx + 5)
+        snippet = "\n".join(f"{idx + 1:4d} | {file_lines[idx]}" for idx in range(lo, hi))
+        return mismatch_note + snippet
 
     def _write_file(self, args: dict[str, Any]) -> ToolStepOutcome:
         raw_path = str(args.get("path", "")).strip()

@@ -58,6 +58,21 @@ def conversation_action(text: str, *, truncated: bool = False, user_text: str = 
     ):
         return None if truncated else AgentAction("inspect")
 
+    # If the user asked for a fix/update (not a how-to explanation) and the model gave DIY
+    # instructions referencing a local workspace file instead of editing it, hand off to tools.
+    if (
+        not truncated
+        and user_text
+        and not re.match(r"\s*(?:how (?:do|can|would|to)|what|why|explain|suggest|plan)\b", user_text, re.I)
+        and re.search(r"\b(?:fix|update|edit|modify|change|implement|repair|resolve)\b", user_text, re.I)
+        and re.search(
+            r"(?:locate|open|update|edit|modify|replace)[^\n]{0,80}`?[\w./\\-]+\.(?:py|js|ts|tsx|jsx|html|css|json)`?",
+            answer,
+            re.IGNORECASE,
+        )
+    ):
+        return AgentAction("inspect")
+
     # Compatibility with models echoing old envelopes from conversation history.
     # Parse only complete JSON and discard every field except a reply's message.
     if answer.startswith("{") and '"action"' in answer[:100]:

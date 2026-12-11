@@ -37,7 +37,7 @@ def _extract_pdf_text(pdf_bytes: bytes) -> str:
             chunks.append(zlib.decompress(match.group(1)).decode("latin-1", errors="replace"))
         except zlib.error:
             chunks.append(match.group(1).decode("latin-1", errors="replace"))
-    return "\n".join(chunks)
+    return "\n".join(chunks).replace("\\(", "(").replace("\\)", ")").replace("\\\\", "\\")
 
 
 def test_planner_tool_loop_streams_full_diagnostics_and_in_memory_pdf(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -444,4 +444,221 @@ def test_monitor_marks_run_failed_when_all_provider_calls_fail_but_keeps_complet
     snap_ok = m2.finish_run(status="completed", final_action="respond", final_message="Recursion is...")
     assert snap_ok is not None
     assert snap_ok["status"] == "completed"
+
+
+def test_edit_file_matches_unique_uniform_indentation_shift_and_preserves_indent(tmp_path: Path) -> None:
+    from ai.workspace_tools import WorkspaceToolExecutor
+
+    calc = tmp_path / "scientific_calculator.html"
+    calc.write_text(
+        "<html>\n"
+        "<body>\n"
+        "    <script>\n"
+        "        function updateDisplay() {\n"
+        "            display.textContent = currentInput;\n"
+        "        }\n"
+        "    </script>\n"
+        "</body>\n"
+        "</html>\n",
+        encoding="utf-8",
+    )
+    ex = WorkspaceToolExecutor(workspace_root=tmp_path, current_dir=tmp_path, allow_outside_workspace=False)
+
+    # 1. Exact dedented block (0 spaces vs 8 spaces in file) matches uniquely and preserves 8-space indent
+    out = ex.execute_call(
+        ToolCall(
+            id="e1",
+            name="edit_file",
+            arguments={
+                "path": "scientific_calculator.html",
+                "old_text": "function updateDisplay() {\n    display.textContent = currentInput;\n}",
+                "new_text": "function updateDisplay() {\n    display.textContent = previousInput + currentInput;\n}",
+            },
+        )
+    )
+    assert out.recoverable_error is False
+    assert out.proposed_action is not None
+    staged = out.proposed_action.files[0].content
+    assert "        function updateDisplay() {\n            display.textContent = previousInput + currentInput;\n        }\n" in staged
+
+    # 2. Ambiguous dedented block must NOT guess
+    dup = tmp_path / "dup.js"
+    dup.write_text("    if (ok) {\n        run();\n    }\n        if (ok) {\n            run();\n        }\n", encoding="utf-8")
+    amb = ex.execute_call(
+        ToolCall(
+            id="e2",
+            name="edit_file",
+            arguments={
+                "path": "dup.js",
+                "old_text": "if (ok) {\n    run();\n}",
+                "new_text": "if (ok) {\n    stop();\n}",
+            },
+        )
+    )
+    assert amb.recoverable_error is True
+    assert "matched 2 locations" in amb.observation
+
+    # 3. Genuine mismatch provides closest-line hint
+    miss = ex.execute_call(
+        ToolCall(
+            id="e3",
+            name="edit_file",
+            arguments={
+                "path": "scientific_calculator.html",
+                "old_text": "function updateDisplay() {\n    nonexistentLine();\n}",
+                "new_text": "function updateDisplay() {}",
+            },
+        )
+    )
+    assert miss.recoverable_error is True
+    assert "Closest lines" in miss.observation
+    assert "First differing line" in miss.observation
+    assert "display.textContent = previousInput + currentInput;" in miss.observation
+    assert "nonexistentLine();" in miss.observation
+
+    # 4. Large multi-line function with non-uniform indentation drift + dropped blank line matches uniquely
+    calc2 = tmp_path / "calc_switch.html"
+    calc2.write_text(
+        "    <script>\n"
+        "        function calculate() {\n"
+        "            if (previousInput === '' || currentInput === '' || operation === null) return;\n"
+        "            let result;\n"
+        "\n"
+        "            switch (operation) {\n"
+        "                case '+':\n"
+        "                    result = prev + current;\n"
+        "                    break;\n"
+        "                default:\n"
+        "                    return;\n"
+        "            }\n"
+        "            currentInput = result.toString();\n"
+        "        }\n"
+        "    </script>\n",
+        encoding="utf-8",
+    )
+    out2 = ex.execute_call(
+        ToolCall(
+            id="e4",
+            name="edit_file",
+            arguments={
+                "path": "calc_switch.html",
+                # Line 1 has 0 spaces, switch/case has 2-space steps, closing `}` has 4 spaces, blank line dropped!
+                "old_text": (
+                    "function calculate() {\n"
+                    "  if (previousInput === '' || currentInput === '' || operation === null) return;\n"
+                    "  let result;\n"
+                    "  switch (operation) {\n"
+                    "    case '+':\n"
+                    "      result = prev + current;\n"
+                    "      break;\n"
+                    "    default:\n"
+                    "      return;\n"
+                    "  }\n"
+                    "  currentInput = result.toString();\n"
+                    "    }"
+                ),
+                "new_text": (
+                    "function calculate() {\n"
+                    "    if (previousInput === '' || currentInput === '' || operation === null) return;\n"
+                    "    let result = prev + current;\n"
+                    "    display.textContent = previousInput + operation + currentInput + ' = ' + result;\n"
+                    "    currentInput = result.toString();\n"
+                    "}"
+                ),
+            },
+        )
+    )
+    assert out2.recoverable_error is False
+    assert out2.proposed_action is not None
+    staged2 = out2.proposed_action.files[0].content
+    assert "        function calculate() {\n" in staged2
+    assert "display.textContent = previousInput + operation + currentInput" in staged2
+
+
+def test_monitor_marks_incomplete_and_stopped_runs_honestly() -> None:
+    m_inc = TelemetryMonitor()
+    m_inc.start_run("Fix calculator")
+    m_inc.mark_failed("Task incomplete. The selected task step budget was reached.")
+    snap_inc = m_inc.finish_run(
+        status="completed",
+        final_action="respond",
+        final_message="Task incomplete. No further queued actions were executed.",
+    )
+    assert snap_inc is not None
+    assert snap_inc["status"] == "failed"
+
+    m_stop = TelemetryMonitor()
+    m_stop.start_run("Long task")
+    m_stop.mark_stopped("Task stopped by user.")
+    snap_stop = m_stop.finish_run(status="completed", final_action="respond", final_message="Task stopped.")
+    assert snap_stop is not None
+    assert snap_stop["status"] == "stopped"
+
+
+def test_workspace_change_detection_and_conversation_handoff_for_calculator_issue() -> None:
+    from ai.conversation import conversation_action
+
+    prompt = (
+        "Currently, my calculator skips displaying the typed operation and directly outputs the answer. "
+        "Please fix this issue so the screen properly renders the full input expression in real time "
+        "before showing the final result."
+    )
+    assert AgentPlanner._is_workspace_change_request(prompt) is True
+    assert AgentPlanner._is_workspace_change_request("My calculator display is broken, please fix it") is True
+    assert AgentPlanner._is_workspace_change_request("How can I fix my calculator display?") is False
+    assert AgentPlanner._is_workspace_change_request("Explain how to fix this issue") is False
+
+    diy_reply = (
+        "Locate the JavaScript section in your `scientific_calculator.html` file and update "
+        "the event listeners to append the input to the display."
+    )
+    handoff = conversation_action(diy_reply, user_text=prompt)
+    assert handoff is not None and handoff.action == "inspect"
+
+
+def test_file_edit_report_explains_whether_and_why_files_were_edited() -> None:
+    # 1. Routed to conversation -> NO + explains conversation routing
+    m_conv = TelemetryMonitor()
+    m_conv.start_run("Fix this issue")
+    m_conv.record_routing(selected_path="conversation", workspace_action=False, query_kind="uncertain")
+    snap_conv = m_conv.finish_run(status="completed", final_action="respond", final_message="Here is sample code")
+    assert snap_conv is not None
+    fe_conv = snap_conv["file_edit_report"]
+    assert fe_conv["edited"] is False
+    assert fe_conv["status_code"] == "not_edited"
+    assert "conversation" in fe_conv["reason"].lower()
+    pdf_bytes, _ = m_conv.get_report_pdf(snap_conv["run_id"])
+    assert pdf_bytes is not None
+    pdf_txt = _extract_pdf_text(pdf_bytes)
+    assert "File Edited?:" in pdf_txt
+    assert "NO (No file was edited)" in pdf_txt
+    assert "chat-only mode with 0 tools" in pdf_txt
+
+    # 2. Failed edit_file attempts -> NO + explains edit failure
+    m_fail = TelemetryMonitor()
+    m_fail.start_run("Fix calculator")
+    m_fail.record_routing(selected_path="native_tool_loop", workspace_action=True)
+    m_fail.record_tool_start(call_id="e1", tool_name="edit_file", arguments={"path": "calc.html"})
+    m_fail.record_tool_end(call_id="e1", tool_name="edit_file", status="error", error="old_text did not match")
+    m_fail.mark_failed("step budget reached")
+    snap_fail = m_fail.finish_run(status="completed", final_action="respond", final_message="Task incomplete.")
+    assert snap_fail is not None
+    fe_fail = snap_fail["file_edit_report"]
+    assert fe_fail["edited"] is False
+    assert fe_fail["edit_attempts"] == 1
+    assert "old_text did not match" in fe_fail["reason"]
+
+    # 3. Approved file write applied -> YES
+    m_ok = TelemetryMonitor()
+    m_ok.start_run("Fix calculator")
+    m_ok.record_routing(selected_path="native_tool_loop", workspace_action=True)
+    m_ok.record_tool_start(call_id="e2", tool_name="edit_file", arguments={"path": "calc.html"})
+    m_ok.record_tool_end(call_id="e2", tool_name="edit_file", status="ok", staged_files=["calc.html"])
+    m_ok.record_files_applied(["calc.html"])
+    snap_ok = m_ok.finish_run(status="completed", final_action="code_write", final_message="Applied.")
+    assert snap_ok is not None
+    fe_ok = snap_ok["file_edit_report"]
+    assert fe_ok["edited"] is True
+    assert fe_ok["status_code"] == "applied"
+    assert "calc.html" in fe_ok["files_applied"]
 

@@ -213,6 +213,7 @@ class RunRecord:
     plan_items: list[dict[str, Any]] = field(default_factory=list)
     files_inspected: list[str] = field(default_factory=list)
     files_modified: list[str] = field(default_factory=list)
+    files_applied: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     final_action: str = ""
     final_message: str = ""
@@ -221,6 +222,7 @@ class RunRecord:
     _open_tool_events: dict[str, tuple[int, float]] = field(default_factory=dict, repr=False)
     _open_provider_event: tuple[int, float] | None = field(default=None, repr=False)
     _marked_failed: bool = field(default=False, repr=False)
+    _marked_stopped: bool = field(default=False, repr=False)
 
     @property
     def duration_ms(self) -> float:
@@ -235,8 +237,101 @@ class RunRecord:
     def total_tool_failures(self) -> int:
         return sum(int(item.get("failed", 0)) for item in self.tool_stats.values())
 
+    def build_file_edit_report(self) -> dict[str, Any]:
+        """Explain clearly whether any file was edited/staged and WHY if no edit happened."""
+        edit_calls = 0
+        edit_ok = 0
+        edit_fail = 0
+        for tool_name in ("edit_file", "write_file"):
+            st = self.tool_stats.get(tool_name)
+            if st:
+                edit_calls += int(st.get("calls", 0))
+                edit_ok += int(st.get("succeeded", 0))
+                edit_fail += int(st.get("failed", 0))
+
+        applied = list(self.files_applied)
+        staged = list(self.files_modified)
+        selected_path = str(self.routing.get("selected_path") or "")
+        workspace_flag = bool(self.routing.get("workspace_action", False))
+        all_provider_failed = bool(self.provider_calls) and all(
+            str(pc.get("outcome") or "").lower() in {"error", "rate_limit", "empty_at_limit", "budget_error"}
+            for pc in self.provider_calls
+        )
+
+        # Find most recent edit-related error if any
+        last_edit_err = ""
+        for ev in reversed(self.events):
+            if ev.tool_name in {"edit_file", "write_file"} and ev.status == "error":
+                last_edit_err = str((ev.details or {}).get("error") or (ev.details or {}).get("output") or "").strip()
+                if last_edit_err:
+                    break
+
+        if applied:
+            status_code = "applied"
+            status_label = f"YES (Applied to disk: {len(applied)} file(s))"
+            reason = f"Approved changes were written to disk: {', '.join(applied)}."
+        elif staged:
+            status_code = "staged"
+            if self.status == "dismissed":
+                status_label = "NO (Staged edits were dismissed)"
+                reason = f"Changes were staged for {', '.join(staged)}, but the user dismissed/rejected the proposal before writing to disk."
+            elif self.status == "stopped":
+                status_label = "NO (Stopped before applying staged edits)"
+                reason = f"Changes were staged for {', '.join(staged)}, but the task was stopped before writing to disk."
+            elif self.status == "failed":
+                status_label = "NO (Staged edits failed validation/apply)"
+                err_tail = self.errors[-1] if self.errors else "pre-write validation or write apply failed"
+                reason = f"Changes were staged for {', '.join(staged)}, but were not written to disk: {err_tail}"
+            else:
+                status_label = f"STAGED (Awaiting user approval: {len(staged)} file(s))"
+                reason = f"Changes were staged in memory for {', '.join(staged)} and are waiting for approval before writing to disk."
+        else:
+            status_code = "not_edited"
+            status_label = "NO (No file was edited)"
+            if self.status == "running":
+                reason = "Run is still in progress; no file edit has been staged or applied yet."
+            elif selected_path == "conversation":
+                reason = (
+                    "Request was routed to 'conversation' (chat-only mode with 0 tools; "
+                    f"workspace_action={workspace_flag}), so the model had no edit_file/write_file tools "
+                    "and replied with plain text/code advice instead of editing files."
+                )
+            elif selected_path in {"knowledge_brain", "local_intent", "direct_fallback"}:
+                reason = f"Request was handled via '{selected_path}' without entering the file-editing tool loop."
+            elif all_provider_failed:
+                err_tail = self.errors[-1] if self.errors else "provider call failed"
+                reason = f"All AI provider call(s) failed before any edit could be attempted: {err_tail}"
+            elif edit_calls > 0 and edit_ok == 0:
+                detail = last_edit_err.splitlines()[0][:240] if last_edit_err else "edit tool rejected arguments"
+                reason = f"Model attempted edit_file/write_file {edit_calls} time(s), but all {edit_fail} failed: {detail}"
+            elif self.status in {"stopped", "dismissed"}:
+                reason = f"Task was {self.status} before any file edit was produced."
+            elif self._marked_failed or self.status == "failed":
+                err_tail = self.errors[-1] if self.errors else "step budget reached or execution failed"
+                reason = f"Execution failed before completing an edit: {err_tail}"
+            else:
+                reason = (
+                    f"Model ran {len(self.provider_calls)} LLM turn(s) and {self.total_tool_calls} tool call(s) "
+                    "but never invoked edit_file or write_file; it returned a text response instead."
+                )
+
+        return {
+            "edited": bool(applied),
+            "applied_to_disk": bool(applied),
+            "staged_for_approval": bool(staged) and not applied and self.status == "awaiting_approval",
+            "status_code": status_code,
+            "status_label": status_label,
+            "reason": reason,
+            "edit_attempts": edit_calls,
+            "edit_succeeded": edit_ok,
+            "edit_failed": edit_fail,
+            "files_staged": staged,
+            "files_applied": applied,
+        }
+
     def to_summary_dict(self) -> dict[str, Any]:
         dur = self.duration_ms
+        file_edit = self.build_file_edit_report()
         return {
             "run_id": self.run_id,
             "prompt": self.prompt,
@@ -254,6 +349,9 @@ class RunRecord:
             "llm_call_count": len(self.provider_calls),
             "tool_call_count": self.total_tool_calls,
             "tool_failure_count": self.total_tool_failures,
+            "file_edited": file_edit["edited"],
+            "file_edit_status": file_edit["status_label"],
+            "file_edit_reason": file_edit["reason"],
             "report_ready": self._pdf_bytes is not None or self.status != "running",
         }
 
@@ -305,6 +403,8 @@ class RunRecord:
             "plan_items": copy.deepcopy(self.plan_items),
             "files_inspected": list(self.files_inspected),
             "files_modified": list(self.files_modified),
+            "files_applied": list(self.files_applied),
+            "file_edit_report": self.build_file_edit_report(),
             "errors": list(self.errors),
             "final_action": self.final_action,
             "final_message": self.final_message,
@@ -975,6 +1075,27 @@ class TelemetryMonitor:
                 if clean and clean not in run.errors:
                     run.errors.append(clean)
 
+    def mark_stopped(self, reason: str = "", *, run_id: str | None = None) -> None:
+        """Mark the active run as stopped/cancelled by user."""
+        with self._lock:
+            run = self._get_run_locked(run_id)
+            if run is None:
+                return
+            run._marked_stopped = True
+
+    def record_files_applied(self, paths: list[str] | tuple[str, ...], *, run_id: str | None = None) -> None:
+        """Record file paths confirmed as written to disk after user approval."""
+        with self._lock:
+            run = self._get_run_locked(run_id)
+            if run is None:
+                return
+            for p in paths:
+                sp = str(p or "").strip()
+                if sp and sp not in run.files_applied:
+                    run.files_applied.append(sp)
+                if sp and sp not in run.files_modified:
+                    run.files_modified.append(sp)
+
     def finish_run(
         self,
         *,
@@ -997,7 +1118,10 @@ class TelemetryMonitor:
                     str(pc.get("outcome") or "").lower() in {"error", "rate_limit", "empty_at_limit", "budget_error"}
                     for pc in run.provider_calls
                 )
-                if run._marked_failed or all_provider_calls_failed:
+                msg_text = str(final_message or run.final_message or "").strip()
+                if run._marked_stopped:
+                    effective_status = "stopped"
+                elif run._marked_failed or all_provider_calls_failed or msg_text.startswith("Task incomplete."):
                     effective_status = "failed"
             run.status = effective_status
             run.ended_at = _now_iso()

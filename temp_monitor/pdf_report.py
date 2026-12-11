@@ -411,10 +411,16 @@ def build_run_report_pdf(run: dict[str, Any]) -> bytes:
         if run.get("active_provider") or run.get("active_model")
         else "None (local / offline path)"
     )
+    file_edit = run.get("file_edit_report") or {}
+    file_edit_status = str(file_edit.get("status_label") or ("YES" if run.get("files_applied") else "NO (No file was edited)"))
+    file_edit_reason = str(file_edit.get("reason") or "-")
+
     pdf.add_kv_grid([
         ("User Prompt", str(run.get("prompt") or "")),
         ("Run Source", str(run.get("source") or "orbit")),
         ("Status", f"{status}  (Final Action: {run.get('final_action') or 'n/a'})"),
+        ("File Edited?", file_edit_status),
+        ("Edit Diagnosis", file_edit_reason),
         ("Started / Ended", f"{run.get('started_at') or '-'}  ->  {run.get('ended_at') or '(in progress)'}"),
         ("Total Duration", f"{run.get('duration_text') or '0ms'} ({run.get('duration_ms', 0)} ms)"),
         ("Active Provider/Model", provider_model),
@@ -429,6 +435,13 @@ def build_run_report_pdf(run: dict[str, Any]) -> bytes:
             f"{run.get('llm_call_count', 0)} LLM call(s) | "
             f"{run.get('total_tool_calls', 0)} tool call(s) "
             f"({run.get('total_tool_failures', 0)} failed)",
+        ),
+        (
+            "Edit Attempts",
+            f"{file_edit.get('edit_attempts', 0)} total "
+            f"({file_edit.get('edit_succeeded', 0)} ok, {file_edit.get('edit_failed', 0)} failed) | "
+            f"Staged: {', '.join(file_edit.get('files_staged') or []) or 'none'} | "
+            f"Applied: {', '.join(file_edit.get('files_applied') or []) or 'none'}",
         ),
     ])
 

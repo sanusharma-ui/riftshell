@@ -928,8 +928,9 @@ class OrbitPanel(QFrame):
                     final_message=final_message,
                 )
             if session := (self.task_session or self.session_provider()):
-                if finished_snap and finished_snap.get("status") == "failed":
-                    self.activity_posted.emit(session, "fail_run", "Failed")
+                if finished_snap and finished_snap.get("status") in {"failed", "stopped"}:
+                    lbl = "Stopped" if finished_snap.get("status") == "stopped" else "Failed"
+                    self.activity_posted.emit(session, "fail_run", lbl)
                 else:
                     self.activity_posted.emit(session, "done_run", "Completed")
 
@@ -1259,6 +1260,11 @@ class OrbitPanel(QFrame):
 
     def show_write_result(self, result):
         if mon := _temp_monitor():
+            written_paths = list(getattr(result, "written_files", None) or getattr(result, "files", None) or ())
+            if result.success and written_paths:
+                mon.record_files_applied([str(p) for p in written_paths])
+            elif result.success and self.task and self.task.pending and getattr(self.task.pending, "files", None):
+                mon.record_files_applied([fw.path for fw in self.task.pending.files])
             mon.record_event(
                 category="file",
                 kind="write",

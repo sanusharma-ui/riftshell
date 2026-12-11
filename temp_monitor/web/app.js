@@ -45,6 +45,9 @@
     toolChips: document.getElementById("tool-chips"),
     toolTableBody: document.getElementById("tool-table-body"),
     routingDl: document.getElementById("routing-dl"),
+    fileEditPill: document.getElementById("file-edit-pill"),
+    fileEditReason: document.getElementById("file-edit-reason"),
+    fileEditDl: document.getElementById("file-edit-dl"),
     llmTotalBadge: document.getElementById("llm-total-badge"),
     providerTableBody: document.getElementById("provider-table-body"),
     planBlock: document.getElementById("plan-block"),
@@ -262,6 +265,35 @@
       const dd = document.createElement("dd");
       dd.textContent = v;
       dl.append(dt, dd);
+    }
+  }
+
+  function renderFileEditStatus(run) {
+    const fe = run && run.file_edit_report;
+    els.fileEditDl.textContent = "";
+    if (!fe) {
+      els.fileEditPill.textContent = "N/A";
+      els.fileEditPill.className = "pill pill-muted";
+      els.fileEditReason.textContent = "Waiting for run…";
+      return;
+    }
+    const code = fe.status_code || "not_edited";
+    els.fileEditPill.textContent = code === "applied" ? "EDITED" : (code === "staged" ? "STAGED" : "NOT EDITED");
+    els.fileEditPill.className = `pill ${code === "applied" ? "pill-ok" : (code === "staged" ? "pill-warn" : "pill-error")}`;
+    els.fileEditReason.textContent = fe.reason || fe.status_label || "";
+
+    const rows = [
+      ["Verdict", fe.status_label || "—"],
+      ["Edit Attempts", `${fe.edit_attempts || 0} total (${fe.edit_succeeded || 0} ok / ${fe.edit_failed || 0} failed)`],
+      ["Files Staged", (fe.files_staged || []).join(", ") || "none"],
+      ["Applied to Disk", (fe.files_applied || []).join(", ") || "none"],
+    ];
+    for (const [k, v] of rows) {
+      const dt = document.createElement("dt");
+      dt.textContent = k;
+      const dd = document.createElement("dd");
+      dd.textContent = v;
+      els.fileEditDl.append(dt, dd);
     }
   }
 
@@ -504,6 +536,7 @@
       els.kpiToolHealth.textContent = "0 failed · 0 events";
       renderToolStats(null);
       renderRouting(null);
+      renderFileEditStatus(null);
       renderProviders(null);
       renderPlanAndOutput(null);
       renderTimeline(null);
@@ -540,6 +573,7 @@
 
     renderToolStats(run);
     renderRouting(run);
+    renderFileEditStatus(run);
     renderProviders(run);
     renderPlanAndOutput(run);
     renderTimeline(run);

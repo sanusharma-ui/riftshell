@@ -434,6 +434,11 @@ def resolve_tool_calls_turn(
 
     def _stop(message: str):
         planner._suspended_tool_loop = None
+        if mon := _temp_monitor():
+            if _cancelled():
+                mon.mark_stopped(message)
+            else:
+                mon.mark_failed(message)
         return AgentAction("respond", message), all_errors, active_provider
 
     def _save_state(action: AgentAction, remaining: tuple[ToolCall, ...], call: ToolCall | None = None):

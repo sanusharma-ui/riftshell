@@ -95,6 +95,14 @@ def mark_failed(reason: str = "", **kwargs: Any) -> None:
     MONITOR.mark_failed(reason, **kwargs)
 
 
+def mark_stopped(reason: str = "", **kwargs: Any) -> None:
+    MONITOR.mark_stopped(reason, **kwargs)
+
+
+def record_files_applied(paths: list[str] | tuple[str, ...], **kwargs: Any) -> None:
+    MONITOR.record_files_applied(paths, **kwargs)
+
+
 def finish_run(**kwargs: Any) -> dict[str, Any] | None:
     return MONITOR.finish_run(**kwargs)
 
@@ -112,9 +120,11 @@ __all__ = [
     "get_web_url",
     "mark_awaiting_approval",
     "mark_failed",
+    "mark_stopped",
     "open_report_pdf",
     "open_web_panel",
     "record_event",
+    "record_files_applied",
     "record_provider_end",
     "record_provider_start",
     "record_routing",

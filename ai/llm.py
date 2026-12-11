@@ -1148,17 +1148,40 @@ class AgentPlanner(LocalFallbackMixin):
 
     @staticmethod
     def _is_workspace_change_request(text: str) -> bool:
-        """Recognize explicit coding work without treating ordinary advice as consent."""
+        """Recognize explicit coding/fix work without treating ordinary advice as consent."""
         if re.search(r"\b(?:do not|don't|without)\s+(?:edit|modify|change|write)\b", text, re.I):
             return False
-        if re.match(r"\s*(?:how (?:do|can|would|to)|what|why|explain|suggest|plan|can (?:i|we))\b", text, re.I) or re.search(r"\b(?:kaise|kya\s+.+?\s+(?:sakta|sakte|sakti))\b", text, re.I):
+        if re.match(
+            r"\s*(?:how (?:do|can|would|to)|what|why|explain|suggest|plan|can (?:i|we|you explain|you suggest))\b",
+            text,
+            re.I,
+        ) or re.search(r"\b(?:kaise|kya\s+.+?\s+(?:sakta|sakte|sakti))\b", text, re.I):
             return False
-        english_action = re.search(
-            r"\b(?:fix|implement|enhance|improve|redesign|refactor|modify|update|create|build|add|repair)\b"
-            r"[\s\S]*\b(?:homepage|home\s*page|website|page|ui|interface|design|project|repo(?:sitory)?|"
-            r"code|file|app(?:lication)?|tests?|bug|feature|function|component|script|[\w.-]+\.(?:py|js|ts|tsx|jsx|html|css))\b", text, re.I)
-        hindi_action = re.search(r"\b(?:project|website|page|design|code|file|app|bug|test)\b[\s\S]*\b(?:banao|bana|badlo|sudhar(?:o)?|karo|kar\s+do|theek\s+kar(?:o|\s+do)?)\b", text, re.I)
-        return bool(english_action or hindi_action)
+        verbs = (
+            r"(?:fix|resolve|debug|patch|implement|enhance|improve|redesign|refactor|"
+            r"modify|update|edit|change|create|build|add|remove|delete|replace|rewrite|repair)"
+        )
+        nouns = (
+            r"(?:homepage|home\s*page|website|web\s*app|page|ui|ux|interface|design|layout|"
+            r"display|screen|calculator|button|form|input|navbar|header|footer|modal|dialog|"
+            r"theme|style|css|html|javascript|js|logic|behaviou?r|project|repo(?:sitory)?|"
+            r"code|file|app(?:lication)?|tests?|bug|issue|problem|error|crash|glitch|"
+            r"feature|function|method|class|component|script|endpoint|api|route|server|module|"
+            r"[\w.-]+\.(?:py|js|ts|tsx|jsx|html|css|json|md|yml|yaml))"
+        )
+        english_action = re.search(rf"\b{verbs}\b[\s\S]*\b{nouns}\b", text, re.I)
+        reverse_action = re.search(
+            rf"\b(?:my|this|the|our)\s+{nouns}\b[\s\S]*\b(?:please\s+)?{verbs}\b",
+            text,
+            re.I,
+        )
+        hindi_action = re.search(
+            rf"\b{nouns}\b[\s\S]*\b(?:banao|bana|badlo|badal\s+do|sudhar(?:o)?|fix\s+kar(?:o|\s+do)?|"
+            r"update\s+kar(?:o|\s+do)?|karo|kar\s+do|theek\s+kar(?:o|\s+do)?|sahi\s+kar(?:o|\s+do)?)\b",
+            text,
+            re.I,
+        )
+        return bool(english_action or reverse_action or hindi_action)
 
     @staticmethod
     def _requests_file_write(text: str) -> bool:

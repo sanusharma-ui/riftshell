@@ -384,6 +384,11 @@ class OrbitActivityDrawer(QFrame):
             top_tools = [f"{name} ×{st.get('calls', 0)}" for name, st in list(tool_stats.items())[:6]]
             more = f" +{len(tool_stats) - 6}" if len(tool_stats) > 6 else ""
             meta_parts.append(f"Tools ({total_tools}): " + " · ".join(top_tools) + more)
+        file_edit = snapshot.get("file_edit_report") or {}
+        if status != "running" and file_edit:
+            fe_code = str(file_edit.get("status_code") or "not_edited")
+            fe_tag = "Applied" if fe_code == "applied" else ("Staged" if fe_code == "staged" else "Not edited")
+            meta_parts.append(f"File Edit: {fe_tag}")
         if meta_parts:
             self.meta_strip.setText("   |   ".join(meta_parts))
             self.meta_strip.setVisible(True)
