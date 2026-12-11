@@ -376,6 +376,7 @@ class AgentPlanner(LocalFallbackMixin):
             and not extracted.candidates
             and not explicit_command
             and self._model_routing_enabled()
+            and self._should_try_conversation_first(user_text)
         ):
             conversation_attempted = True
             if mon is not None:
@@ -386,7 +387,7 @@ class AgentPlanner(LocalFallbackMixin):
                     workspace_action=workspace_action,
                     explicit_command=explicit_command,
                     selected_path="conversation",
-                    reason="No command candidates extracted; trying conversational response first",
+                    reason="Question/advice request; trying lightweight conversational response first",
                     duration_ms=route_ms,
                 )
             answer = self._answer_conversation(user_text)
@@ -1147,41 +1148,71 @@ class AgentPlanner(LocalFallbackMixin):
         return action
 
     @staticmethod
+    def _should_try_conversation_first(text: str) -> bool:
+        """True only for pure questions, explanations, advice, or greetings.
+
+        All other uncertain/ambiguous prompts bypass tool-less chat and go straight to
+        the native tool-calling LLM (`tool_choice="auto"`) so the model itself decides
+        whether to invoke workspace tools or reply directly — no domain word lists needed.
+        """
+        stripped = text.strip()
+        if not stripped:
+            return True
+        if re.match(
+            r"^(?:who|what(?:'s|s)?|why|when|where|how\s+(?:do|does|did|can|could|would|should|to|is|are)|"
+            r"explain|tell\s+me|teach\s+me|describe|define|compare|suggest|plan|brainstorm|"
+            r"give\s+(?:me\s+)?(?:advice|an?\s+(?:example|overview|explanation|idea)|ideas|information|tips)|"
+            r"could\s+you\s+(?:tell|explain)|can\s+(?:i|we|you\s+(?:explain|tell|suggest))|"
+            r"help\s+me\s+(?:plan|understand|learn|verify)|"
+            r"hello|hi|hey|thanks?|thank\s+you)\b",
+            stripped,
+            re.I,
+        ):
+            return True
+        if re.search(
+            r"\b(?:kya\s+hai|kya\s+hota\s+hai|kaise(?:\s+(?:kaam|kar|banao|banaye))?|samjhao|batao|ke\s+baare\s+mein)\b",
+            stripped,
+            re.I,
+        ) and not re.search(r"\b(?:fix|theek|thik|sahi|edit|update|patch)\b", stripped, re.I):
+            return True
+        return False
+
+    @staticmethod
     def _is_workspace_change_request(text: str) -> bool:
-        """Recognize explicit coding/fix work without treating ordinary advice as consent."""
+        """Domain-agnostic check for explicit edit/fix requests (no hardcoded app-noun lists)."""
         if re.search(r"\b(?:do not|don't|without)\s+(?:edit|modify|change|write)\b", text, re.I):
             return False
         if re.match(
-            r"\s*(?:how (?:do|can|would|to)|what|why|explain|suggest|plan|can (?:i|we|you explain|you suggest))\b",
+            r"\s*(?:how (?:do|does|can|could|would|to)|what|why|who|when|explain|suggest|plan|"
+            r"teach\s+me|tell\s+me|give\s+advice|can (?:i|we|you explain|you suggest))\b",
             text,
             re.I,
         ) or re.search(r"\b(?:kaise|kya\s+.+?\s+(?:sakta|sakte|sakti))\b", text, re.I):
             return False
-        verbs = (
-            r"(?:fix|resolve|debug|patch|implement|enhance|improve|redesign|refactor|"
-            r"modify|update|edit|change|create|build|add|remove|delete|replace|rewrite|repair)"
+        if re.search(r"\b(?:poem|story|essay|joke|song|haiku|paragraph|email|letter)\b", text, re.I):
+            return False
+        has_english_imperative = bool(
+            re.search(
+                r"\b(?:fix|resolve|debug|patch|implement|enhance|improve|redesign|refactor|"
+                r"modify|update|edit|repair)\b",
+                text,
+                re.I,
+            )
         )
-        nouns = (
-            r"(?:homepage|home\s*page|website|web\s*app|page|ui|ux|interface|design|layout|"
-            r"display|screen|calculator|button|form|input|navbar|header|footer|modal|dialog|"
-            r"theme|style|css|html|javascript|js|logic|behaviou?r|project|repo(?:sitory)?|"
-            r"code|file|app(?:lication)?|tests?|bug|issue|problem|error|crash|glitch|"
-            r"feature|function|method|class|component|script|endpoint|api|route|server|module|"
-            r"[\w.-]+\.(?:py|js|ts|tsx|jsx|html|css|json|md|yml|yaml))"
+        has_hindi_imperative = bool(
+            re.search(
+                r"\b(?:theek\s+kar(?:o|\s+do)?|thik\s+kar(?:o|\s+do)?|sahi\s+kar(?:o|\s+do)?|"
+                r"fix\s+kar(?:o|\s+do)?|sudhar(?:o)?|badal\s+do|badlo|update\s+kar(?:o|\s+do)?|"
+                r"banao|bana\s+do)\b",
+                text,
+                re.I,
+            )
         )
-        english_action = re.search(rf"\b{verbs}\b[\s\S]*\b{nouns}\b", text, re.I)
-        reverse_action = re.search(
-            rf"\b(?:my|this|the|our)\s+{nouns}\b[\s\S]*\b(?:please\s+)?{verbs}\b",
-            text,
-            re.I,
+        has_file_change = bool(
+            re.search(r"\b[\w.-]+\.(?:py|js|ts|tsx|jsx|html|css|json|yml|yaml)\b", text, re.I)
+            and re.search(r"\b(?:create|build|add|change|remove|delete|replace|rewrite|write)\b", text, re.I)
         )
-        hindi_action = re.search(
-            rf"\b{nouns}\b[\s\S]*\b(?:banao|bana|badlo|badal\s+do|sudhar(?:o)?|fix\s+kar(?:o|\s+do)?|"
-            r"update\s+kar(?:o|\s+do)?|karo|kar\s+do|theek\s+kar(?:o|\s+do)?|sahi\s+kar(?:o|\s+do)?)\b",
-            text,
-            re.I,
-        )
-        return bool(english_action or reverse_action or hindi_action)
+        return has_english_imperative or has_hindi_imperative or has_file_change
 
     @staticmethod
     def _requests_file_write(text: str) -> bool:

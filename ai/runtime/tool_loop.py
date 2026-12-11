@@ -339,6 +339,7 @@ def resolve_tool_calls_turn(
     staged_version = resumed_state.staged_version if resumed_state else 0
     call_counts: dict[str, int] = dict(resumed_state.call_counts) if resumed_state else {}
     failed_calls = set(resumed_state.failed_calls) if resumed_state else set()
+    last_validation_report: tuple[int, tuple[str, ...]] | None = None
 
     def _summarize_with_model(raw_summary: str) -> str:
         if not getattr(planner, "auto_llm_compaction", False) or _cancelled():
@@ -730,28 +731,34 @@ def resolve_tool_calls_turn(
 
         if executor.staged_files:
             syntax_errors, warnings = _validation()
-            new_warnings = [w for w in warnings if w not in seen_warnings]
+            new_warnings = [
+                w for w in warnings
+                if w not in seen_warnings and not w.startswith("Pre-existing ")
+            ]
             issues = syntax_errors + new_warnings
             if issues:
                 deferred_calls = remaining_after_effect + deferred_calls
                 if rounds_used >= max_rounds:
                     return _finish_writes(deferred_calls)
                 seen_warnings.update(new_warnings)
-                report = ("Pre-write verification caught issues (nothing written to disk):\n"
-                          + "\n".join(f"- {item}" for item in issues)
-                          + "\nInspect or repair the staged files before continuing.")
-                messages.append({"role": "user", "content": report})
-                accumulated_observations.append({"tool_call_id": "validation", "tool": "validation", "result": report})
-                executor._emit("warn", f"Self-repairing {len(issues)} pre-write issue(s)")
-                if mon is not None:
-                    mon.record_event(
-                        category="decision",
-                        kind="validation",
-                        title=f"Pre-write validation triggered self-repair for {len(issues)} issue(s)",
-                        badge=f"{len(syntax_errors)} error(s), {len(new_warnings)} warning(s)",
-                        status="warn",
-                        details={"issues": issues},
-                    )
+                validation_sig = (staged_version, tuple(issues))
+                if validation_sig != last_validation_report:
+                    last_validation_report = validation_sig
+                    report = ("Pre-write verification caught issues (nothing written to disk):\n"
+                              + "\n".join(f"- {item}" for item in issues)
+                              + "\nInspect or repair the staged files before continuing.")
+                    messages.append({"role": "user", "content": report})
+                    accumulated_observations.append({"tool_call_id": "validation", "tool": "validation", "result": report})
+                    executor._emit("warn", f"Self-repairing {len(issues)} pre-write issue(s)")
+                    if mon is not None:
+                        mon.record_event(
+                            category="decision",
+                            kind="validation",
+                            title=f"Pre-write validation triggered self-repair for {len(issues)} issue(s)",
+                            badge=f"{len(syntax_errors)} error(s), {len(new_warnings)} warning(s)",
+                            status="warn",
+                            details={"issues": issues},
+                        )
             elif not has_read_or_diag_in_round or remaining_after_effect or deferred_calls:
                 return _finish_writes(remaining_after_effect + deferred_calls)
 

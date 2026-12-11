@@ -432,9 +432,7 @@ class ActiveDirectoryAndLocalLLM256KTests(unittest.TestCase):
 
             captured_payloads: list[dict] = []
             ollama_turns = [
-                # 1. Conversation triage hands off cleanly even with <thought>
-                {"response": "<thought>Needs workspace files.</thought>[[ORBIT_WORKSPACE]]"},
-                # 2. Model reads README.md + a.py + b.py in parallel via JSON tool_calls
+                # 1. Model reads README.md + a.py + b.py in parallel via JSON tool_calls
                 {
                     "response": (
                         "<thought>Let me read all three files first.</thought>"
@@ -448,7 +446,7 @@ class ActiveDirectoryAndLocalLLM256KTests(unittest.TestCase):
                         })
                     )
                 },
-                # 3. Model applies surgical edits to BOTH a.py and b.py in a single turn
+                # 2. Model applies surgical edits to BOTH a.py and b.py in a single turn
                 {
                     "response": (
                         "<thought>Updating both constants.</thought>"
@@ -495,7 +493,10 @@ class ActiveDirectoryAndLocalLLM256KTests(unittest.TestCase):
                     return self._raw
 
             def fake_urlopen(req, timeout=30):
-                captured_payloads.append(json.loads(req.data.decode("utf-8")))
+                body = json.loads(req.data.decode("utf-8"))
+                captured_payloads.append(body)
+                if "[[ORBIT_WORKSPACE]]" in str(body.get("prompt", "")):
+                    return _Resp({"response": "<thought>Needs workspace files.</thought>[[ORBIT_WORKSPACE]]"})
                 return _Resp(ollama_turns.pop(0))
 
             with patch("ai.llm.urllib.request.urlopen", side_effect=fake_urlopen):
@@ -536,6 +537,235 @@ class ActiveDirectoryAndLocalLLM256KTests(unittest.TestCase):
         step3 = run.accept(AgentAction("shell", command="run pytest -q", continue_after_result=False))
         self.assertEqual(step3.action, "shell")
         self.assertFalse(run.stopped)
+
+    def test_validate_css_structure_preserves_line_numbers_across_multiline_comments(self):
+        from ai.engine.verifier import validate_css_structure
+
+        css = (
+            "/*\n"
+            " * Multiline header comment\n"
+            " * line 3\n"
+            " */\n"
+            "body {\n"
+            "  color: orange;\n"
+            "}\n"
+            "}\n"
+        )
+        err = validate_css_structure("styles.css", css)
+        self.assertIn("line 8", err)
+
+    def test_preexisting_css_and_html_syntax_errors_warn_without_blocking_unrelated_edit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            css_file = root / "styles.css"
+            css_file.write_text(
+                "body {\n  color: #6f4e37;\n}\n}\n",
+                encoding="utf-8",
+            )
+            html_file = root / "index.html"
+            html_file.write_text(
+                "<html><head><style>body{}</head><body>Hi</body></html>\n",
+                encoding="utf-8",
+            )
+
+            ex = WorkspaceToolExecutor(workspace_root=root, current_dir=root, allow_outside_workspace=False)
+            # 1. Unrelated edit to CSS with pre-existing extra `}` should warn, not hard-block.
+            out = ex.execute_call(
+                ToolCall(
+                    id="c1",
+                    name="edit_file",
+                    arguments={
+                        "path": "styles.css",
+                        "old_text": "  color: #6f4e37;",
+                        "new_text": "  color: #ff9933;",
+                    },
+                )
+            )
+            self.assertIsNotNone(out.proposed_action)
+            syntax_errors, warnings = ex.validate_staged_changes()
+            self.assertEqual(syntax_errors, [])
+            self.assertTrue(any(w.startswith("Pre-existing CSS syntax error") for w in warnings), warnings)
+
+            # 2. Introducing a NEW unclosed `{` after the pre-existing stray `}` MUST still hard-block.
+            ex.execute_call(
+                ToolCall(
+                    id="c2",
+                    name="edit_file",
+                    arguments={
+                        "path": "styles.css",
+                        "old_text": "}\n}\n",
+                        "new_text": "}\n}\n@media (max-width: 600px) {\n  body { color: red; }\n",
+                    },
+                )
+            )
+            syntax_errors2, _ = ex.validate_staged_changes()
+            self.assertTrue(any("CSS syntax error" in e for e in syntax_errors2), syntax_errors2)
+
+            # 3. Brand-new CSS file with syntax error MUST still hard-block.
+            ex_new = WorkspaceToolExecutor(workspace_root=root, current_dir=root, allow_outside_workspace=False)
+            ex_new.execute_call(
+                ToolCall(
+                    id="c3",
+                    name="write_file",
+                    arguments={"path": "brand_new.css", "content": "body {}\n}\n"},
+                )
+            )
+            syntax_errors3, _ = ex_new.validate_staged_changes()
+            self.assertTrue(any("CSS syntax error" in e for e in syntax_errors3), syntax_errors3)
+
+            # 4. Pre-existing HTML structure error does not block an unrelated text edit.
+            ex_html = WorkspaceToolExecutor(workspace_root=root, current_dir=root, allow_outside_workspace=False)
+            ex_html.execute_call(
+                ToolCall(
+                    id="c4",
+                    name="edit_file",
+                    arguments={"path": "index.html", "old_text": "Hi", "new_text": "Hello"},
+                )
+            )
+            html_errs, html_warns = ex_html.validate_staged_changes()
+            self.assertEqual(html_errs, [])
+            self.assertTrue(any(w.startswith("Pre-existing HTML structure error") for w in html_warns), html_warns)
+
+    def test_edit_file_reports_matched_line_numbers_and_supports_start_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            css_file = root / "styles.css"
+            css_file.write_bytes(
+                b".a {\r\n  margin: 0;\r\n}\r\n"
+                b".b {\r\n  margin: 0;\r\n}\r\n"
+                b".c {\r\n  margin: 0;\r\n}\r\n"
+            )
+            ex = WorkspaceToolExecutor(workspace_root=root, current_dir=root, allow_outside_workspace=False)
+
+            # Ambiguous without start_line -> reports matched line numbers and start_line hint.
+            ambig = ex.execute_call(
+                ToolCall(
+                    id="a1",
+                    name="edit_file",
+                    arguments={
+                        "path": "styles.css",
+                        "old_text": "  margin: 0;\n}",
+                        "new_text": "  margin: 8px;\n}",
+                    },
+                )
+            )
+            self.assertTrue(ambig.recoverable_error)
+            self.assertIn("lines 2, 5, 8", ambig.observation)
+            self.assertIn("start_line", ambig.observation)
+
+            # With start_line=5 -> uniquely updates only the `.b` block.
+            ok = ex.execute_call(
+                ToolCall(
+                    id="a2",
+                    name="edit_file",
+                    arguments={
+                        "path": "styles.css",
+                        "old_text": "  margin: 0;\n}",
+                        "new_text": "  margin: 8px;\n}",
+                        "start_line": 5,
+                    },
+                )
+            )
+            self.assertFalse(ok.recoverable_error)
+            self.assertIsNotNone(ok.proposed_action)
+            updated = ok.proposed_action.files[0].content.replace("\r\n", "\n")
+            self.assertEqual(
+                updated,
+                ".a {\n  margin: 0;\n}\n"
+                ".b {\n  margin: 8px;\n}\n"
+                ".c {\n  margin: 0;\n}\n",
+            )
+
+    def test_tool_loop_allows_preexisting_css_edit_and_deduplicates_validation_prompt(self):
+        from ai.modes import OrbitMode
+        from ai.providers.base import ProviderTurnResult
+        from ai.runtime.tool_loop import resolve_tool_calls_turn
+
+        class _FakeLoopPlanner:
+            def __init__(self, root_dir: Path, turns: list[ProviderTurnResult]):
+                self.config = SimpleNamespace(workspace_root=root_dir, allow_outside_workspace=False)
+                self.mode = OrbitMode()
+                self.command_names = set()
+                self.current_dir_provider = lambda: root_dir
+                self.native_context_provider = None
+                self.taint = TaintTracker()
+                self._suspended_tool_loop = None
+                self._turns = list(turns)
+                self.captured_messages: list[list[dict]] = []
+
+            def _request_provider_turn(self, prompt, **kwargs):
+                self.captured_messages.append(list(kwargs.get("messages") or []))
+                if not self._turns:
+                    return None, ["no turns left"], "test"
+                return self._turns.pop(0), [], "test"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "styles.css").write_text("body {\n  color: #6f4e37;\n}\n}\n", encoding="utf-8")
+            (root / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+            # Part A: Pre-existing CSS stray `}` does not block an unrelated edit in the tool loop.
+            planner_css = _FakeLoopPlanner(root, turns=[])
+            action, _errs, _prov = resolve_tool_calls_turn(
+                planner_css,
+                base_prompt="Use orange color",
+                tool_calls=(
+                    ToolCall(
+                        id="e1",
+                        name="edit_file",
+                        arguments={
+                            "path": "styles.css",
+                            "old_text": "  color: #6f4e37;",
+                            "new_text": "  color: #ff9933;",
+                            "explanation": "Switch primary color to orange.",
+                        },
+                    ),
+                ),
+            )
+            self.assertEqual(action.action, "code_write")
+            self.assertEqual(len(action.files), 1)
+            self.assertIn("#ff9933", action.files[0].content)
+            self.assertIn("Pre-existing CSS syntax error", action.message)
+
+            # Part B: Unchanged staged_files after read_file must not repeat validation prompt.
+            planner_py = _FakeLoopPlanner(
+                root,
+                turns=[
+                    # Turn 1 after validation error: model calls read_file (staged_version unchanged)
+                    ProviderTurnResult(
+                        tool_calls=(ToolCall(id="r1", name="read_file", arguments={"path": "app.py"}),),
+                    ),
+                    # Turn 2: model fixes syntax error
+                    ProviderTurnResult(
+                        tool_calls=(
+                            ToolCall(
+                                id="f1",
+                                name="write_file",
+                                arguments={"path": "app.py", "content": "x = 2\n"},
+                            ),
+                        ),
+                    ),
+                ],
+            )
+            action_py, _errs_py, _prov_py = resolve_tool_calls_turn(
+                planner_py,
+                base_prompt="Update app.py",
+                tool_calls=(
+                    ToolCall(
+                        id="b1",
+                        name="write_file",
+                        arguments={"path": "app.py", "content": "def broken(:\n"},
+                    ),
+                ),
+            )
+            self.assertEqual(action_py.action, "code_write")
+            self.assertEqual(action_py.files[0].content, "x = 2\n")
+            # Second LLM turn saw only 1 pre-write validation user message (not duplicated after read_file).
+            val_msgs_in_turn2 = [
+                m for m in planner_py.captured_messages[1]
+                if m.get("role") == "user" and "Pre-write verification caught issues" in str(m.get("content", ""))
+            ]
+            self.assertEqual(len(val_msgs_in_turn2), 1)
 
 
 if __name__ == "__main__":

@@ -178,6 +178,10 @@ CORE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 "path": {"type": "string", "description": "Target file path."},
                 "old_text": {"type": "string", "description": "Exact existing text block to replace."},
                 "new_text": {"type": "string", "description": "Replacement text block."},
+                "start_line": {
+                    "type": "integer",
+                    "description": "Optional 1-based line number near the target block to disambiguate when `old_text` matches multiple locations.",
+                },
                 "explanation": {"type": "string", "description": "Short explanation of the change."},
                 "continue_after_result": {
                     "type": "boolean",
@@ -547,33 +551,68 @@ class WorkspaceToolExecutor:
         if not self.staged_files:
             return [], []
         from ai.engine.diff_review import review_working_changes
-        from ai.engine.verifier import validate_css_structure, validate_html_structure
+        from ai.engine.verifier import (
+            css_brace_defect_counts,
+            validate_css_structure,
+            validate_html_structure,
+        )
 
         syntax_errors: list[str] = []
+        preexisting_warnings: list[str] = []
         working_rel: dict[str, str] = {}
         originals_rel: dict[str, str | None] = {}
 
         for target, content in self.staged_files.items():
             rel = self._rel_display(target)
+            orig = self.original_files.get(target)
             working_rel[rel] = content
-            originals_rel[rel] = self.original_files.get(target)
+            originals_rel[rel] = orig
             ext = target.suffix.lower()
             if ext in {".py", ".pyw"}:
                 try:
                     compile(content, rel, "exec")
                 except SyntaxError as exc:
-                    syntax_errors.append(f"{rel}:{exc.lineno}: SyntaxError: {exc.msg}")
+                    prefix = ""
+                    if orig is not None:
+                        try:
+                            compile(orig, rel, "exec")
+                        except SyntaxError:
+                            prefix = "Pre-existing "
+                    syntax_errors.append(f"{prefix}{rel}:{exc.lineno}: SyntaxError: {exc.msg}")
             elif ext == ".json":
                 try:
                     json.loads(content)
                 except ValueError as exc:
-                    syntax_errors.append(f"{rel}: Invalid JSON: {exc}")
+                    prefix = ""
+                    if orig is not None:
+                        try:
+                            json.loads(orig)
+                        except ValueError:
+                            prefix = "Pre-existing "
+                    syntax_errors.append(f"{prefix}{rel}: Invalid JSON: {exc}")
             elif ext in {".css", ".scss"}:
                 if err := validate_css_structure(rel, content):
-                    syntax_errors.append(err)
+                    is_preexisting = False
+                    if orig is not None:
+                        orig_unexp, orig_unclosed = css_brace_defect_counts(orig)
+                        if orig_unexp > 0 or orig_unclosed > 0:
+                            new_unexp, new_unclosed = css_brace_defect_counts(content)
+                            if new_unexp <= orig_unexp and new_unclosed <= orig_unclosed:
+                                is_preexisting = True
+                    if is_preexisting:
+                        preexisting_warnings.append(
+                            f"Pre-existing {err} (already present before this edit; not blocking unrelated changes)"
+                        )
+                    else:
+                        syntax_errors.append(err)
             elif ext in {".html", ".htm"}:
                 if err := validate_html_structure(rel, content):
-                    syntax_errors.append(err)
+                    if orig is not None and validate_html_structure(rel, orig) == err:
+                        preexisting_warnings.append(
+                            f"Pre-existing {err} (already present before this edit; not blocking unrelated changes)"
+                        )
+                    else:
+                        syntax_errors.append(err)
 
         if syntax_errors:
             return syntax_errors, []
@@ -583,7 +622,7 @@ class WorkspaceToolExecutor:
             originals_rel,
             self._get_repo_index(),
         )
-        return [], contract_warnings
+        return [], preexisting_warnings + contract_warnings
 
     def _get_repo_index(self):
         if self._repo_index is None:
@@ -1381,12 +1420,86 @@ class WorkspaceToolExecutor:
         outcome = SLASH_ROUTER.execute("/health", ctx)
         return ToolStepOutcome(observation=outcome.output)
 
+    @staticmethod
+    def _find_substring_offsets(haystack: str, needle: str) -> list[tuple[int, int]]:
+        """Return ``(char_offset, one_based_line_no)`` for every non-overlapping occurrence of ``needle``."""
+        if not needle:
+            return []
+        hits: list[tuple[int, int]] = []
+        pos = 0
+        line_no = 1
+        while True:
+            idx = haystack.find(needle, pos)
+            if idx == -1:
+                break
+            line_no += haystack.count("\n", pos, idx)
+            hits.append((idx, line_no))
+            next_pos = idx + len(needle)
+            line_no += haystack.count("\n", idx, next_pos)
+            pos = next_pos
+        return hits
+
+    @staticmethod
+    def _format_match_lines(line_numbers: list[int], limit: int = 8) -> str:
+        """Format matched 1-based line numbers concisely for error guidance."""
+        if not line_numbers:
+            return ""
+        shown = ", ".join(str(ln) for ln in line_numbers[:limit])
+        if len(line_numbers) > limit:
+            shown += f", ... (+{len(line_numbers) - limit} more)"
+        return f"lines {shown}"
+
+    @staticmethod
+    def _pick_by_start_line(
+        matches: list[Any],
+        line_of: Callable[[Any], int],
+        start_line: int | None,
+    ) -> Any | None:
+        """Select a single match using an optional 1-based ``start_line`` hint, or return ``None`` if ambiguous."""
+        if start_line is None or not matches:
+            return None
+        exact = [m for m in matches if line_of(m) == start_line]
+        if len(exact) == 1:
+            return exact[0]
+        near = [m for m in matches if abs(line_of(m) - start_line) <= 3]
+        if len(near) == 1:
+            return near[0]
+        return None
+
+    def _stage_edit_outcome(
+        self,
+        target: Path,
+        raw_path: str,
+        updated: str,
+        explanation: str,
+        cont: bool,
+    ) -> ToolStepOutcome:
+        self._stage_file(target, updated)
+        self._emit("patch", f"Staged surgical edit to `{self._rel_display(target)}`")
+        return ToolStepOutcome(
+            proposed_action=AgentAction(
+                action="code_write",
+                files=[FileWrite(path=raw_path, content=updated)],
+                message=explanation or f"Prepared surgical update for `{raw_path}`.",
+                continue_after_result=cont,
+            )
+        )
+
     def _edit_file(self, args: dict[str, Any]) -> ToolStepOutcome:
         raw_path = str(args.get("path", "")).strip()
         old_text = str(args.get("old_text", ""))
         new_text = str(args.get("new_text", ""))
         explanation = str(args.get("explanation", "")).strip()
         cont = bool(args.get("continue_after_result", False))
+        raw_start_line = args.get("start_line")
+        start_line: int | None = None
+        if raw_start_line is not None and str(raw_start_line).strip() != "":
+            try:
+                parsed_line = int(raw_start_line)
+                if parsed_line >= 1:
+                    start_line = parsed_line
+            except (TypeError, ValueError):
+                start_line = None
 
         if not raw_path:
             return ToolStepOutcome(observation="edit_file requires a target 'path'.", recoverable_error=True)
@@ -1426,101 +1539,101 @@ class WorkspaceToolExecutor:
                 recoverable_error=True,
             )
 
-        occurrences = existing.count(old_text)
-        if occurrences == 0:
-            # Try normalized CRLF -> LF matching if Windows line endings caused the miss
-            norm_existing = existing.replace("\r\n", "\n")
-            norm_old = old_text.replace("\r\n", "\n")
-            norm_new = new_text.replace("\r\n", "\n")
-            norm_count = norm_existing.count(norm_old)
-            if norm_count == 1:
-                updated_norm = norm_existing.replace(norm_old, norm_new, 1)
+        exact_hits = self._find_substring_offsets(existing, old_text)
+        if len(exact_hits) == 1:
+            pos = exact_hits[0][0]
+            updated = existing[:pos] + new_text + existing[pos + len(old_text) :]
+            return self._stage_edit_outcome(target, raw_path, updated, explanation, cont)
+
+        if len(exact_hits) > 1:
+            picked = self._pick_by_start_line(exact_hits, lambda item: item[1], start_line)
+            if picked is not None:
+                pos = picked[0]
+                updated = existing[:pos] + new_text + existing[pos + len(old_text) :]
+                return self._stage_edit_outcome(target, raw_path, updated, explanation, cont)
+            lines_str = self._format_match_lines([ln for _, ln in exact_hits])
+            return ToolStepOutcome(
+                observation=(
+                    f"`old_text` matched {len(exact_hits)} locations in `{raw_path}` (at {lines_str}). "
+                    "Include 2-3 surrounding unchanged lines in `old_text` and `new_text`, "
+                    "or pass `start_line=<line>` to select the intended occurrence."
+                ),
+                recoverable_error=True,
+            )
+
+        # Try normalized CRLF -> LF matching if Windows line endings caused the miss
+        norm_existing = existing.replace("\r\n", "\n")
+        norm_old = old_text.replace("\r\n", "\n")
+        norm_new = new_text.replace("\r\n", "\n")
+        norm_hits = self._find_substring_offsets(norm_existing, norm_old)
+        if len(norm_hits) == 1:
+            pos = norm_hits[0][0]
+            updated_norm = norm_existing[:pos] + norm_new + norm_existing[pos + len(norm_old) :]
+            if "\r\n" in existing:
+                updated_norm = updated_norm.replace("\n", "\r\n")
+            return self._stage_edit_outcome(target, raw_path, updated_norm, explanation, cont)
+        if len(norm_hits) > 1:
+            picked = self._pick_by_start_line(norm_hits, lambda item: item[1], start_line)
+            if picked is not None:
+                pos = picked[0]
+                updated_norm = norm_existing[:pos] + norm_new + norm_existing[pos + len(norm_old) :]
                 if "\r\n" in existing:
                     updated_norm = updated_norm.replace("\n", "\r\n")
-                self._stage_file(target, updated_norm)
-                self._emit("patch", f"Staged surgical edit to `{self._rel_display(target)}`")
-                return ToolStepOutcome(
-                    proposed_action=AgentAction(
-                        action="code_write",
-                        files=[FileWrite(path=raw_path, content=updated_norm)],
-                        message=explanation or f"Prepared surgical update for `{raw_path}`.",
-                        continue_after_result=cont,
-                    )
-                )
-            if norm_count == 0:
-                updated_indent, indent_matches = self._replace_with_uniform_indent(norm_existing, norm_old, norm_new)
-                if indent_matches == 1 and updated_indent is not None:
-                    if "\r\n" in existing:
-                        updated_indent = updated_indent.replace("\n", "\r\n")
-                    self._stage_file(target, updated_indent)
-                    self._emit("patch", f"Staged surgical edit to `{self._rel_display(target)}`")
-                    return ToolStepOutcome(
-                        proposed_action=AgentAction(
-                            action="code_write",
-                            files=[FileWrite(path=raw_path, content=updated_indent)],
-                            message=explanation or f"Prepared surgical update for `{raw_path}`.",
-                            continue_after_result=cont,
-                        )
-                    )
-                if indent_matches > 1:
-                    return ToolStepOutcome(
-                        observation=(
-                            f"`old_text` matched {indent_matches} locations in `{raw_path}` when ignoring leading indentation. "
-                            "Include 2-3 surrounding unchanged lines in `old_text` and `new_text` so the match is unique."
-                        ),
-                        recoverable_error=True,
-                    )
-                updated_trim, trim_matches = self._replace_with_trimmed_lines(norm_existing, norm_old, norm_new)
-                if trim_matches == 1 and updated_trim is not None:
-                    if "\r\n" in existing:
-                        updated_trim = updated_trim.replace("\n", "\r\n")
-                    self._stage_file(target, updated_trim)
-                    self._emit("patch", f"Staged surgical edit to `{self._rel_display(target)}`")
-                    return ToolStepOutcome(
-                        proposed_action=AgentAction(
-                            action="code_write",
-                            files=[FileWrite(path=raw_path, content=updated_trim)],
-                            message=explanation or f"Prepared surgical update for `{raw_path}`.",
-                            continue_after_result=cont,
-                        )
-                    )
-                if trim_matches > 1:
-                    return ToolStepOutcome(
-                        observation=(
-                            f"`old_text` matched {trim_matches} locations in `{raw_path}` when ignoring per-line whitespace. "
-                            "Include 2-3 surrounding unchanged lines in `old_text` and `new_text` so the match is unique."
-                        ),
-                        recoverable_error=True,
-                    )
-            hint = self._closest_match_hint(norm_existing, norm_old)
+                return self._stage_edit_outcome(target, raw_path, updated_norm, explanation, cont)
+            lines_str = self._format_match_lines([ln for _, ln in norm_hits])
             return ToolStepOutcome(
                 observation=(
-                    f"`old_text` did not match `{raw_path}` verbatim. "
-                    "Call `read_file` on the target lines first to get exact indentation and context."
-                    + (f"\n\nClosest lines in `{raw_path}`:\n{hint}" if hint else "")
+                    f"`old_text` matched {len(norm_hits)} locations in `{raw_path}` (at {lines_str}). "
+                    "Include 2-3 surrounding unchanged lines in `old_text` and `new_text`, "
+                    "or pass `start_line=<line>` to select the intended occurrence."
                 ),
                 recoverable_error=True,
             )
 
-        if occurrences > 1:
+        updated_indent, indent_lines = self._replace_with_uniform_indent(
+            norm_existing, norm_old, norm_new, start_line=start_line
+        )
+        if updated_indent is not None:
+            if "\r\n" in existing:
+                updated_indent = updated_indent.replace("\n", "\r\n")
+            return self._stage_edit_outcome(target, raw_path, updated_indent, explanation, cont)
+        if len(indent_lines) > 1:
+            lines_str = self._format_match_lines(indent_lines)
             return ToolStepOutcome(
                 observation=(
-                    f"`old_text` matched {occurrences} locations in `{raw_path}`. "
-                    "Include 2-3 surrounding unchanged lines in `old_text` and `new_text` so the match is unique."
+                    f"`old_text` matched {len(indent_lines)} locations in `{raw_path}` (at {lines_str}) "
+                    "when ignoring leading indentation. Include 2-3 surrounding unchanged lines in `old_text` "
+                    "and `new_text`, or pass `start_line=<line>` to select the intended occurrence."
                 ),
                 recoverable_error=True,
             )
 
-        updated = existing.replace(old_text, new_text, 1)
-        self._stage_file(target, updated)
-        self._emit("patch", f"Staged surgical edit to `{self._rel_display(target)}`")
+        updated_trim, trim_lines = self._replace_with_trimmed_lines(
+            norm_existing, norm_old, norm_new, start_line=start_line
+        )
+        if updated_trim is not None:
+            if "\r\n" in existing:
+                updated_trim = updated_trim.replace("\n", "\r\n")
+            return self._stage_edit_outcome(target, raw_path, updated_trim, explanation, cont)
+        if len(trim_lines) > 1:
+            lines_str = self._format_match_lines(trim_lines)
+            return ToolStepOutcome(
+                observation=(
+                    f"`old_text` matched {len(trim_lines)} locations in `{raw_path}` (at {lines_str}) "
+                    "when ignoring per-line whitespace. Include 2-3 surrounding unchanged lines in `old_text` "
+                    "and `new_text`, or pass `start_line=<line>` to select the intended occurrence."
+                ),
+                recoverable_error=True,
+            )
+
+        hint = self._closest_match_hint(norm_existing, norm_old)
         return ToolStepOutcome(
-            proposed_action=AgentAction(
-                action="code_write",
-                files=[FileWrite(path=raw_path, content=updated)],
-                message=explanation or f"Prepared surgical update for `{raw_path}`.",
-                continue_after_result=cont,
-            )
+            observation=(
+                f"`old_text` did not match `{raw_path}` verbatim. "
+                "Call `read_file` on the target lines first to get exact indentation and context."
+                + (f"\n\nClosest lines in `{raw_path}`:\n{hint}" if hint else "")
+            ),
+            recoverable_error=True,
         )
 
     @staticmethod
@@ -1549,11 +1662,13 @@ class WorkspaceToolExecutor:
         norm_existing: str,
         norm_old: str,
         norm_new: str,
-    ) -> tuple[str | None, int]:
-        """Match a block uniquely when only a uniform leading indentation offset differs, preserving file indent."""
+        *,
+        start_line: int | None = None,
+    ) -> tuple[str | None, list[int]]:
+        """Match a block uniquely (or via ``start_line``) when only uniform leading indentation differs."""
         old_lines = norm_old.splitlines()
         if not old_lines or not any(line.strip() for line in old_lines):
-            return None, 0
+            return None, []
         old_prefix = cls._common_leading_ws(old_lines) or ""
         old_dedented = [
             (line[len(old_prefix) :] if line.strip() else "")
@@ -1563,7 +1678,7 @@ class WorkspaceToolExecutor:
         file_lines = norm_existing.splitlines(keepends=True)
         n = len(old_lines)
         if len(file_lines) < n:
-            return None, 0
+            return None, []
 
         matches: list[tuple[int, str]] = []
         for start in range(len(file_lines) - n + 1):
@@ -1576,10 +1691,17 @@ class WorkspaceToolExecutor:
             if win_dedented == old_dedented:
                 matches.append((start, win_prefix))
 
-        if len(matches) != 1:
-            return None, len(matches)
+        match_lines = [start + 1 for start, _ in matches]
+        if len(matches) == 0:
+            return None, []
+        if len(matches) == 1:
+            chosen = matches[0]
+        else:
+            chosen = cls._pick_by_start_line(matches, lambda item: item[0] + 1, start_line)
+            if chosen is None:
+                return None, match_lines
 
-        start_idx, file_prefix = matches[0]
+        start_idx, file_prefix = chosen
         had_trailing_nl = file_lines[start_idx + n - 1].endswith("\n")
         if norm_new == "":
             replacement_lines: list[str] = []
@@ -1598,7 +1720,7 @@ class WorkspaceToolExecutor:
                 replacement_lines[-1] = replacement_lines[-1][:-1]
 
         updated_lines = file_lines[:start_idx] + replacement_lines + file_lines[start_idx + n :]
-        return "".join(updated_lines), 1
+        return "".join(updated_lines), [start_idx + 1]
 
     @classmethod
     def _replace_with_trimmed_lines(
@@ -1606,12 +1728,14 @@ class WorkspaceToolExecutor:
         norm_existing: str,
         norm_old: str,
         norm_new: str,
-    ) -> tuple[str | None, int]:
-        """Match a multi-line block uniquely when only per-line leading/trailing whitespace or blank lines drifted."""
+        *,
+        start_line: int | None = None,
+    ) -> tuple[str | None, list[int]]:
+        """Match a multi-line block uniquely (or via ``start_line``) when only per-line whitespace drifted."""
         old_lines = norm_old.splitlines()
         old_non_empty = [ln.strip() for ln in old_lines if ln.strip()]
         if len(old_non_empty) < 2:
-            return None, 0
+            return None, []
 
         file_lines = norm_existing.splitlines(keepends=True)
         n = len(old_lines)
@@ -1644,10 +1768,17 @@ class WorkspaceToolExecutor:
                 if len(collected) == len(old_non_empty):
                     matches.append((start, end))
 
-        if len(matches) != 1:
-            return None, len(matches)
+        match_lines = [start + 1 for start, _ in matches]
+        if len(matches) == 0:
+            return None, []
+        if len(matches) == 1:
+            chosen = matches[0]
+        else:
+            chosen = cls._pick_by_start_line(matches, lambda item: item[0] + 1, start_line)
+            if chosen is None:
+                return None, match_lines
 
-        start_idx, end_idx = matches[0]
+        start_idx, end_idx = chosen
         matched_slice = file_lines[start_idx:end_idx]
         first_file_line = next((ln for ln in matched_slice if ln.strip()), "")
         file_prefix = first_file_line[: len(first_file_line) - len(first_file_line.lstrip(" \t"))]
@@ -1667,7 +1798,7 @@ class WorkspaceToolExecutor:
                 replacement_lines[-1] = replacement_lines[-1][:-1]
 
         updated_lines = file_lines[:start_idx] + replacement_lines + file_lines[end_idx:]
-        return "".join(updated_lines), 1
+        return "".join(updated_lines), [start_idx + 1]
 
     @staticmethod
     def _closest_match_hint(norm_existing: str, norm_old: str) -> str:

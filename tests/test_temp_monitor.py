@@ -616,6 +616,56 @@ def test_workspace_change_detection_and_conversation_handoff_for_calculator_issu
     assert handoff is not None and handoff.action == "inspect"
 
 
+def test_unseen_human_prompts_reach_native_tools_without_hardcoded_word_lists(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Any non-question prompt (English or Hinglish, arbitrary domain) must reach native tools directly."""
+    from ai.query_intent import QueryIntent
+
+    modes = default_modes()
+    cfg = SimpleNamespace(
+        ai_provider="groq",
+        ai_provider_order=("groq",),
+        groq_api_key="test-key",
+        groq_model="llama-3.3-70b-versatile",
+        groq_timeout_seconds=30,
+        gemini_api_key="",
+        gemini_model="gemini-3.8-flash",
+        openai_api_key="",
+        openai_model="gpt-4.1",
+        openai_base_url="",
+        openai_timeout_seconds=60,
+        ollama_base_url="http://127.0.0.1:11434",
+        ollama_model="",
+        ollama_timeout_seconds=15,
+        workspace_root=tmp_path,
+        allow_outside_workspace=False,
+        ai_memory_enabled=False,
+        orbit_mode=select_mode(modes, "High"),
+        orbit_modes=modes,
+    )
+    for prompt in (
+        "The login spinner freezes forever when password is wrong",
+        "Bhai equals dabane se pehle expression gayab ho jata hai",
+        "Clicking checkout leaves the cart total blank",
+    ):
+        planner = AgentPlanner(config=cfg, command_names=["files"], command_catalog=["files: list"], current_dir_provider=lambda: tmp_path)
+        planner.knowledge_brain = None
+        planner._groq = object()
+        monkeypatch.setattr("ai.llm.classify_query", lambda _t: QueryIntent("uncertain", 0.25, 0.04))
+        seen_calls: list[dict] = []
+
+        def _fake_turn(provider, prompt_text, **kwargs):
+            seen_calls.append({"provider": provider, "prompt": prompt_text, **kwargs})
+            return ProviderTurnResult(text=json.dumps({"action": "respond", "message": "Checked."}))
+
+        monkeypatch.setattr(planner, "_call_provider_turn", _fake_turn)
+        planner.plan(prompt)
+        assert len(seen_calls) == 1
+        assert seen_calls[0].get("tools"), f"Expected native tools for prompt: {prompt!r}"
+        assert seen_calls[0].get("conversation") is False
+        # High mode prompt should stay lean (well under the old 32k-char bloat)
+        assert len(seen_calls[0]["prompt"]) < 18000
+
+
 def test_file_edit_report_explains_whether_and_why_files_were_edited() -> None:
     # 1. Routed to conversation -> NO + explains conversation routing
     m_conv = TelemetryMonitor()

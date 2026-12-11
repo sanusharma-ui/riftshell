@@ -117,10 +117,37 @@ def _run_subprocess(
         return 127, f"Could not execute {' '.join(argv)}: {exc}", perf_counter() - started
 
 
+def _strip_css_non_code(content: str) -> str:
+    """Strip CSS comments and string literals while preserving exact line numbers."""
+    def _keep_newlines(match: re.Match[str]) -> str:
+        return "\n" * match.group(0).count("\n")
+
+    def _replace_string(match: re.Match[str]) -> str:
+        return '""' + ("\n" * match.group(0).count("\n"))
+
+    cleaned = re.sub(r"/\*.*?\*/", _keep_newlines, content, flags=re.DOTALL)
+    return re.sub(r"""(?:'[^'\\]*(?:\\.[^'\\]*)*'|"[^"\\]*(?:\\.[^"\\]*)*")""", _replace_string, cleaned)
+
+
+def css_brace_defect_counts(content: str) -> tuple[int, int]:
+    """Return ``(unexpected_closing_braces, unclosed_opening_braces)`` for CSS/SCSS."""
+    cleaned = _strip_css_non_code(content)
+    depth = 0
+    unexpected_closes = 0
+    for ch in cleaned:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            if depth == 0:
+                unexpected_closes += 1
+            else:
+                depth -= 1
+    return unexpected_closes, depth
+
+
 def validate_css_structure(path: str, content: str) -> str:
     """Verify balanced `{` / `}` braces in CSS/SCSS (ignoring comments and strings)."""
-    cleaned = re.sub(r"/\*.*?\*/", "", content, flags=re.DOTALL)
-    cleaned = re.sub(r"""(?:'[^'\\]*(?:\\.[^'\\]*)*'|"[^"\\]*(?:\\.[^"\\]*)*")""", '""', cleaned)
+    cleaned = _strip_css_non_code(content)
     depth = 0
     for lineno, line in enumerate(cleaned.splitlines(), start=1):
         for ch in line:
