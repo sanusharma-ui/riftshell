@@ -411,7 +411,10 @@ class AgentPlanner(LocalFallbackMixin):
                 continuation_context = ""
             else:
                 self._suspended_tool_loop = None
-                suspended = None
+                return AgentAction(
+                    "respond",
+                    "The task directory changed before continuation. Start a fresh request; queued actions were not executed.",
+                )
 
         if suspended is None:
             sanitized_obs = []

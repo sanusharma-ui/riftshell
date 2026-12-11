@@ -71,7 +71,6 @@ def test_homepage_action_cannot_end_as_tool_less_advice(tmp_path, monkeypatch):
     assert any(call.kwargs.get("tools") for call in provider.call_args_list), "No tool-enabled turn occurred"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="AR-02: tool calls after the first twelve disappear")
 def test_all_calls_in_large_read_batch_receive_results(tmp_path):
     calls = []
     for i in range(13):
@@ -85,7 +84,6 @@ def test_all_calls_in_large_read_batch_receive_results(tmp_path):
     assert results == {call.id for call in calls}
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="AR-03: invalid staged Python escapes the last-round gate")
 def test_exhausted_syntax_repair_never_returns_invalid_write(tmp_path):
     calls = [ToolCall(f"write_{i}", "write_file", {"path": "broken.py", "content": "def broken(:\n"}) for i in range(4)]
     planner = loop_planner(tmp_path, [ProviderTurnResult(tool_calls=(c,)) for c in calls[1:]])
@@ -94,7 +92,6 @@ def test_exhausted_syntax_repair_never_returns_invalid_write(tmp_path):
     assert action.action != "code_write", "Invalid Python was returned as an approvable write"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="AR-04: mixed read/write followed by respond skips syntax gate")
 def test_mixed_read_write_cannot_bypass_validation(tmp_path):
     (tmp_path / "notes.txt").write_text("project notes", encoding="utf-8")
     planner = loop_planner(tmp_path, [final_turn()])
@@ -122,7 +119,6 @@ def test_blocked_task_is_not_persisted_as_completed():
     assert store.finish_run.call_args.kwargs["status"] != "completed"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="AR-07: requested verification is lost after a write without continuation flag")
 def test_explicit_verification_survives_write_approval(tmp_path):
     planner = loop_planner(tmp_path, [])
     action = run_loop(planner, [ToolCall("write", "write_file", {"path": "app.py", "content": "x = 1\n"})])
