@@ -604,7 +604,7 @@ class ProjectAgent:
         cancelled: Callable[[], bool] | None = None,
         allow_outside_workspace: bool = False,
         verify_after_write: bool = True,
-        max_verify_fixes: int = 2,
+        max_verify_fixes: int | None = None,
         hybrid: bool = False,
     ) -> None:
         self.planner = planner
@@ -614,7 +614,10 @@ class ProjectAgent:
         self._cancelled = cancelled or (lambda: False)
         self.allow_outside_workspace = allow_outside_workspace
         self.verify_after_write = verify_after_write
-        self.max_verify_fixes = max(0, int(max_verify_fixes))
+        self.max_verify_fixes = max(0, int(
+            max_verify_fixes if max_verify_fixes is not None
+            else getattr(getattr(planner, "mode", None), "max_retries", 3)
+        ))
         self.hybrid = bool(hybrid or is_hybrid_env_enabled())
         self.profile: ModelProfile = resolve_model_profile(planner)
         self.primary_provider = self.profile.provider

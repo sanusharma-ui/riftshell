@@ -15,6 +15,7 @@ MODE_LIMITS = {
     "history_turns": (0, 200), "max_files": (1, 500),
     "file_chars": (256, 500_000), "max_steps": (1, 100),
     "inspection_passes": (1, 50),
+    "max_retries": (0, 20),
 }
 
 
@@ -29,6 +30,7 @@ class OrbitMode:
     max_steps: int = 4
     inspection_passes: int = 2
     compact_prompt: bool = True
+    max_retries: int = 3
 
     @classmethod
     def from_dict(cls, data: dict) -> "OrbitMode":

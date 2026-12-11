@@ -13,6 +13,7 @@ from typing import Any
 
 from ai.modes import OutputBudgetError
 from ai.providers.base import ProviderTurnResult, ToolCall, ToolSpec, normalize_gemini_model
+from ai.providers.gemini_history import content_history, dump_record, interaction_history
 
 
 def create_gemini_client(api_key: str) -> Any:
@@ -72,7 +73,7 @@ def call_gemini(
     if has_interactions:
         kwargs: dict[str, Any] = {
             "model": resolved_model,
-            "input": prompt,
+            "input": interaction_history(messages, prompt),
             "store": False,
             "generation_config": {
                 "max_output_tokens": max_output_tokens,
@@ -89,8 +90,19 @@ def call_gemini(
             raise OutputBudgetError(output_budget_message, partial_text=partial_text)
 
         calls: list[ToolCall] = []
+        replay_prefix: list[dict] = []
+        thoughts: list[str] = []
         for step in getattr(interaction, "steps", ()) or ():
+            replay_prefix.append(dump_record(step))
             step_type = step.get("type") if isinstance(step, dict) else getattr(step, "type", None)
+            if step_type in {"thought", "thinking", "reasoning"}:
+                t_val = (
+                    step.get("summary") or step.get("text") or step.get("content")
+                    if isinstance(step, dict)
+                    else (getattr(step, "summary", None) or getattr(step, "text", None) or getattr(step, "content", None))
+                )
+                if t_val:
+                    thoughts.append(str(t_val).strip())
             if step_type == "function_call":
                 call_id = (
                     step.get("id") if isinstance(step, dict) else getattr(step, "id", None)
@@ -104,13 +116,26 @@ def call_gemini(
                     else getattr(step, "arguments", None)
                 )
                 if fn_name:
-                    calls.append(ToolCall(id=str(call_id), name=str(fn_name), arguments=_parse_args(fn_args)))
+                    calls.append(ToolCall(id=str(call_id), name=str(fn_name), arguments=_parse_args(fn_args),
+                                          provider_data={"gemini_steps": replay_prefix}))
+                    replay_prefix = []
 
+        if calls and replay_prefix:
+            calls[-1].provider_data["gemini_steps"].extend(replay_prefix)
+
+        thinking_str = "\n\n".join(t for t in thoughts if t)
+        diag = {"endpoint": "gemini.interactions", "status": status}
         if calls:
-            return ProviderTurnResult(text=partial_text, tool_calls=tuple(calls), finish_reason="tool_calls")
+            return ProviderTurnResult(
+                text=partial_text,
+                tool_calls=tuple(calls),
+                finish_reason="tool_calls",
+                thinking=thinking_str,
+                diagnostics=diag,
+            )
         if not partial_text.strip():
             raise RuntimeError("Gemini returned an empty response.")
-        return ProviderTurnResult(text=partial_text, finish_reason="stop")
+        return ProviderTurnResult(text=partial_text, finish_reason="stop", thinking=thinking_str, diagnostics=diag)
 
     # 2. Offline wheel compatibility path (`google-genai` 1.x `client.models`)
     if has_models:
@@ -140,7 +165,7 @@ def call_gemini(
 
         response = client.models.generate_content(
             model=resolved_model,
-            contents=prompt,
+            contents=content_history(messages, prompt),
             config=config_dict,
         )
         return _extract_legacy_candidates(response, output_budget_message)
@@ -158,14 +183,22 @@ def call_gemini(
 
 def _extract_legacy_candidates(response: Any, output_budget_message: str) -> ProviderTurnResult:
     calls: list[ToolCall] = []
+    thoughts: list[str] = []
     hit_max_tokens = False
     for candidate in getattr(response, "candidates", ()) or ():
         reason = getattr(candidate, "finish_reason", None)
         if reason == 2 or getattr(reason, "name", "") == "MAX_TOKENS":
             hit_max_tokens = True
         content = getattr(candidate, "content", None)
+        replay_prefix = []
         for part in getattr(content, "parts", ()) or ():
+            if getattr(part, "thought", False) and getattr(part, "text", None):
+                thoughts.append(str(part.text).strip())
             fc = getattr(part, "function_call", None)
+            record = dump_record(part)
+            if fc and not isinstance(record.get("function_call"), dict):
+                record["function_call"] = dump_record(fc)
+            replay_prefix.append(record)
             if fc and getattr(fc, "name", None):
                 raw_args = getattr(fc, "args", None) or {}
                 calls.append(
@@ -173,16 +206,27 @@ def _extract_legacy_candidates(response: Any, output_budget_message: str) -> Pro
                         id=getattr(fc, "id", None) or f"call_{uuid.uuid4().hex[:8]}",
                         name=str(fc.name),
                         arguments=_parse_args(raw_args),
+                        provider_data={"gemini_parts": replay_prefix},
                     )
                 )
+                replay_prefix = []
+        if calls and replay_prefix:
+            calls[-1].provider_data["gemini_parts"].extend(replay_prefix)
 
+    thinking_str = "\n\n".join(t for t in thoughts if t)
     if calls:
         text_part = ""
         try:
             text_part = getattr(response, "text", "") or ""
         except Exception:
             text_part = ""
-        return ProviderTurnResult(text=text_part, tool_calls=tuple(calls), finish_reason="tool_calls")
+        return ProviderTurnResult(
+            text=text_part,
+            tool_calls=tuple(calls),
+            finish_reason="tool_calls",
+            thinking=thinking_str,
+            diagnostics={"endpoint": "gemini.generate_content"},
+        )
 
     if hit_max_tokens:
         try:
@@ -197,4 +241,9 @@ def _extract_legacy_candidates(response: Any, output_budget_message: str) -> Pro
     text = getattr(response, "text", "") or ""
     if not text.strip():
         raise RuntimeError("Gemini returned an empty response.")
-    return ProviderTurnResult(text=text, finish_reason="stop")
+    return ProviderTurnResult(
+        text=text,
+        finish_reason="stop",
+        thinking=thinking_str,
+        diagnostics={"endpoint": "gemini.generate_content"},
+    )

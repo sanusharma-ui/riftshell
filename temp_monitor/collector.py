@@ -218,6 +218,12 @@ class RunRecord:
     final_action: str = ""
     final_message: str = ""
     final_command: str = ""
+    failure_category: str = ""
+    failure_where: str = ""
+    failure_summary: str = ""
+    failure_event_seq: int | None = None
+    live_thinking: str = ""
+    llm_thoughts: list[dict[str, Any]] = field(default_factory=list)
     _pdf_bytes: bytes | None = field(default=None, repr=False)
     _open_tool_events: dict[str, tuple[int, float]] = field(default_factory=dict, repr=False)
     _open_provider_event: tuple[int, float] | None = field(default=None, repr=False)
@@ -236,6 +242,180 @@ class RunRecord:
     @property
     def total_tool_failures(self) -> int:
         return sum(int(item.get("failed", 0)) for item in self.tool_stats.values())
+
+    def build_failure_diagnosis(self) -> dict[str, Any]:
+        """Build a forensic root-cause report explaining WHY a run failed and WHERE it went wrong."""
+        selected_path = str(self.routing.get("selected_path") or "")
+        workspace_flag = bool(self.routing.get("workspace_action", False))
+        all_provider_failed = bool(self.provider_calls) and all(
+            str(pc.get("outcome") or "").lower() in {"error", "rate_limit", "empty_at_limit", "budget_error"}
+            for pc in self.provider_calls
+        )
+        failed_tools = [
+            ev for ev in self.events
+            if ev.tool_name and ev.status == "error"
+        ]
+        failed_providers = [
+            ev for ev in self.events
+            if ev.category in {"provider", "thinking"} and ev.status == "error"
+        ]
+        last_llm_ev = next(
+            (ev for ev in reversed(self.events) if ev.category in {"thinking", "provider"} and ev.kind in {"evaluating", "provider_call"}),
+            None,
+        )
+
+        edit_calls = sum(int(self.tool_stats.get(t, {}).get("calls", 0)) for t in ("edit_file", "write_file"))
+        edit_ok = sum(int(self.tool_stats.get(t, {}).get("succeeded", 0)) for t in ("edit_file", "write_file"))
+        edit_fail = sum(int(self.tool_stats.get(t, {}).get("failed", 0)) for t in ("edit_file", "write_file"))
+
+        evidence: list[str] = []
+        if selected_path:
+            evidence.append(f"Routing path: `{selected_path}` (workspace_action={workspace_flag}, intent={self.routing.get('query_kind') or 'n/a'}).")
+        if self.provider_calls:
+            last_pc = self.provider_calls[-1]
+            tools_ret = last_pc.get("tool_calls_returned") or []
+            evidence.append(
+                f"LLM calls: {len(self.provider_calls)} (last: {last_pc.get('provider')}/{last_pc.get('model')}, "
+                f"tools_supplied={last_pc.get('tools_count', 0)}, tool_calls_returned={len(tools_ret)}, "
+                f"prompt=~{last_pc.get('estimated_prompt_tokens', 0)} tok, outcome={last_pc.get('outcome')}, "
+                f"finish={last_pc.get('finish_reason') or 'n/a'})."
+            )
+            diag_map = last_pc.get("diagnostics") or {}
+            if diag_map:
+                diag_bits = [f"{k}={v}" for k, v in diag_map.items() if v not in ("", None)]
+                if diag_bits:
+                    evidence.append("Provider diagnostics: " + ", ".join(diag_bits[:8]) + ".")
+        evidence.append(
+            f"Tools executed: {self.total_tool_calls} total ({self.total_tool_failures} failed) | "
+            f"Files inspected: {len(self.files_inspected)} | Staged: {len(self.files_modified)} | Applied: {len(self.files_applied)}."
+        )
+        for err in self.errors[-3:]:
+            evidence.append(f"Recorded error: {err[:260]}")
+
+        is_failed = self.status in {"failed", "stopped", "dismissed"} or self._marked_failed
+        has_warnings = bool(failed_tools or failed_providers or self.errors)
+        if not is_failed and not has_warnings:
+            return {
+                "failed": False,
+                "severity": "ok",
+                "category": "none",
+                "headline": "Execution healthy — no failures detected",
+                "why": "Run completed without recorded errors.",
+                "where": "None",
+                "culprit_event_seq": None,
+                "evidence": evidence,
+                "suggested_fix": "",
+            }
+
+        category = self.failure_category
+        where = self.failure_where
+        why = self.failure_summary
+        culprit_seq = self.failure_event_seq
+        headline = ""
+        suggested_fix = ""
+
+        if self.status == "stopped" or self._marked_stopped:
+            category = category or "cancelled"
+            headline = "Task stopped before completion"
+            why = why or (self.errors[-1] if self.errors else "Execution was stopped by user or runtime guard.")
+            where = where or f"Phase: {self.current_phase}"
+            suggested_fix = "Re-run the prompt when ready, or inspect completed steps below."
+        elif self.status == "dismissed":
+            category = category or "dismissed"
+            headline = "Proposed changes were dismissed"
+            why = why or "The user declined/dismissed the staged proposal before it was applied."
+            where = where or "Approval gate"
+            suggested_fix = "Refine your instructions and run again if you want a different edit."
+        elif all_provider_failed:
+            category = category or "provider_error"
+            culprit = failed_providers[-1] if failed_providers else None
+            culprit_seq = culprit_seq or (culprit.seq if culprit else None)
+            err_detail = self.errors[-1] if self.errors else "Provider returned an error or empty response"
+            headline = f"AI provider call failed ({self.active_provider or 'provider'} / {self.active_model or 'model'})"
+            why = why or f"All {len(self.provider_calls)} LLM provider call(s) failed: {err_detail}"
+            where = where or (f"Step #{culprit.seq} · Provider {culprit.provider}/{culprit.model}" if culprit else "LLM Provider Request")
+            suggested_fix = "Verify provider connection/API key/Ollama server status, model name, and context/output token budget."
+        elif category == "model_skipped_tools" or (
+            workspace_flag and self.total_tool_calls == 0 and self.provider_calls and not all_provider_failed and self.final_action == "respond"
+        ):
+            category = "model_skipped_tools"
+            culprit_seq = culprit_seq or (last_llm_ev.seq if last_llm_ev else None)
+            last_pc = self.provider_calls[-1] if self.provider_calls else {}
+            headline = "Model replied with plain text/JSON instead of calling workspace tools"
+            why = why or (
+                f"The request required workspace changes (workspace_action=True) and {last_pc.get('tools_count', 0)} native "
+                f"tools were supplied, but {self.active_provider or 'the model'} ({self.active_model or 'n/a'}) returned a "
+                f"text `respond` envelope without calling any tool (0 tool calls, 0 files inspected/edited)."
+            )
+            where = where or (
+                f"Step #{last_llm_ev.seq} · LLM Turn #{len(self.provider_calls)} "
+                f"({self.active_provider}/{self.active_model}) -> Tool Loop Entry"
+                if last_llm_ev else "LLM Turn -> Tool Loop Entry"
+            )
+            suggested_fix = (
+                "Ensure the model supports native tool calling with the active prompt, or specify the target file/component; "
+                "Orbit's auto-inspection recovery will also nudge the model with the directory listing."
+            )
+        elif edit_calls > 0 and edit_ok == 0:
+            category = category or "edit_mismatch"
+            edit_ev = next((ev for ev in reversed(failed_tools) if ev.tool_name in {"edit_file", "write_file"}), None)
+            culprit_seq = culprit_seq or (edit_ev.seq if edit_ev else None)
+            err_detail = str((edit_ev.details or {}).get("error") or (edit_ev.details or {}).get("output") or "").strip() if edit_ev else ""
+            headline = f"File edit failed ({edit_fail}/{edit_calls} edit attempts rejected)"
+            why = why or f"Model called edit_file/write_file {edit_calls} time(s), but every edit failed: {err_detail[:320] or 'argument mismatch'}"
+            where = where or (f"Step #{edit_ev.seq} · Tool `{edit_ev.tool_name}` ({edit_ev.badge})" if edit_ev else "Workspace edit tool")
+            suggested_fix = "Inspect the target file's exact lines and check indentation/whitespace matching in `edit_file`."
+        elif "validation" in (category or "").lower() or any("pre-write validation" in e.lower() for e in self.errors):
+            category = category or "validation_failed"
+            val_ev = next((ev for ev in reversed(self.events) if ev.kind == "validation"), None)
+            culprit_seq = culprit_seq or (val_ev.seq if val_ev else None)
+            headline = "Pre-write syntax / AST validation blocked the staged edit"
+            why = why or (self.errors[-1] if self.errors else "Staged file edits failed syntax or AST validation.")
+            where = where or (f"Step #{val_ev.seq} · Pre-write validation" if val_ev else "Pre-write validation gate")
+            suggested_fix = "Check the syntax/AST error details in the validation step; no broken code was written to disk."
+        elif "budget" in (category or "").lower() or any("step budget" in e.lower() or "planning budget" in e.lower() for e in self.errors):
+            category = category or "step_budget_exhausted"
+            headline = "Step / planning budget reached before finishing"
+            why = why or (self.errors[-1] if self.errors else "The selected Orbit mode step budget was exhausted before completing the task.")
+            where = where or f"Tool loop after {len(self.provider_calls)} LLM turn(s) and {self.total_tool_calls} tool call(s)"
+            suggested_fix = "Switch to High or Agentic Orbit mode (higher max_steps) or narrow the task scope."
+        elif failed_tools:
+            category = category or "tool_error"
+            ft = failed_tools[-1]
+            culprit_seq = culprit_seq or ft.seq
+            err_detail = str((ft.details or {}).get("error") or (ft.details or {}).get("output") or "").strip()
+            headline = f"Tool `{ft.tool_name}` failed during execution"
+            why = why or (self.errors[-1] if self.errors else f"`{ft.tool_name}` returned an error: {err_detail[:320]}")
+            where = where or f"Step #{ft.seq} · Tool `{ft.tool_name}` ({ft.badge or 'n/a'})"
+            suggested_fix = "Review the tool arguments and error output in the highlighted timeline step."
+        elif workspace_flag and not self.files_modified and not self.files_applied and self.status == "failed":
+            category = category or "no_edits_produced"
+            culprit_seq = culprit_seq or (last_llm_ev.seq if last_llm_ev else None)
+            headline = "Workspace change requested, but no file edits were produced"
+            why = why or (
+                f"Model ran {len(self.provider_calls)} LLM turn(s) and {self.total_tool_calls} tool call(s) "
+                f"(inspected {len(self.files_inspected)} file(s)), then ended with `respond` without calling `edit_file` or `write_file`."
+            )
+            where = where or (f"Step #{last_llm_ev.seq} · Final LLM Turn ({self.active_provider}/{self.active_model})" if last_llm_ev else "Planner finalization")
+            suggested_fix = "Check the model's final message and thought trace to see why it stopped before staging an edit."
+        else:
+            category = category or ("runtime_error" if is_failed else "warning")
+            headline = "Execution failed" if is_failed else "Completed with warnings/errors"
+            why = why or (self.errors[-1] if self.errors else "Execution did not complete cleanly.")
+            where = where or f"Phase: {self.current_phase}"
+            suggested_fix = "Inspect the timeline trace and LLM decision steps for exact details."
+
+        return {
+            "failed": bool(is_failed),
+            "severity": "error" if is_failed else "warn",
+            "category": category,
+            "headline": headline,
+            "why": why,
+            "where": where,
+            "culprit_event_seq": culprit_seq,
+            "evidence": evidence,
+            "suggested_fix": suggested_fix,
+        }
 
     def build_file_edit_report(self) -> dict[str, Any]:
         """Explain clearly whether any file was edited/staged and WHY if no edit happened."""
@@ -307,8 +487,11 @@ class RunRecord:
             elif self.status in {"stopped", "dismissed"}:
                 reason = f"Task was {self.status} before any file edit was produced."
             elif self._marked_failed or self.status == "failed":
-                err_tail = self.errors[-1] if self.errors else "step budget reached or execution failed"
-                reason = f"Execution failed before completing an edit: {err_tail}"
+                diag = self.build_failure_diagnosis()
+                if self.errors:
+                    reason = f"Execution failed before completing an edit: {self.errors[-1]}"
+                else:
+                    reason = diag["why"]
             else:
                 reason = (
                     f"Model ran {len(self.provider_calls)} LLM turn(s) and {self.total_tool_calls} tool call(s) "
@@ -405,6 +588,9 @@ class RunRecord:
             "files_modified": list(self.files_modified),
             "files_applied": list(self.files_applied),
             "file_edit_report": self.build_file_edit_report(),
+            "failure_diagnosis": self.build_failure_diagnosis(),
+            "live_thinking": self.live_thinking,
+            "llm_thoughts": copy.deepcopy(self.llm_thoughts),
             "errors": list(self.errors),
             "final_action": self.final_action,
             "final_message": self.final_message,
@@ -700,6 +886,8 @@ class TelemetryMonitor:
         max_output_tokens: int = 0,
         candidates: list[str] | None = None,
         reason: str = "",
+        prompt_preview: str = "",
+        messages_count: int = 0,
         run_id: str | None = None,
     ) -> None:
         with self._lock:
@@ -710,6 +898,7 @@ class TelemetryMonitor:
             run.active_provider = provider
             run.active_model = model
             run.current_phase = "Thinking"
+            run.live_thinking = ""
             mode_label = "conversation" if conversation else (f"tool loop ({tools_count} tools)" if tools_count else "JSON action")
             if is_first_for_provider:
                 why = reason or (f"Selected from provider order: {' -> '.join(candidates)}" if candidates else "Configured active provider")
@@ -739,6 +928,19 @@ class TelemetryMonitor:
                 sel_payload = None
 
             eval_title = f"Evaluating with {provider.title()} ({model})"
+            eval_details: dict[str, Any] = {
+                "provider": provider,
+                "model": model,
+                "conversation": conversation,
+                "tools_count": tools_count,
+                "prompt_chars": prompt_chars,
+                "estimated_prompt_tokens": estimated_prompt_tokens,
+                "max_output_tokens": max_output_tokens,
+            }
+            if messages_count:
+                eval_details["messages_count"] = messages_count
+            if prompt_preview:
+                eval_details["prompt_preview"] = _truncate_text(prompt_preview, 1200)
             eval_ev = self._append_event_locked(
                 run,
                 category="thinking",
@@ -748,15 +950,7 @@ class TelemetryMonitor:
                 status="running",
                 provider=provider,
                 model=model,
-                details={
-                    "provider": provider,
-                    "model": model,
-                    "conversation": conversation,
-                    "tools_count": tools_count,
-                    "prompt_chars": prompt_chars,
-                    "estimated_prompt_tokens": estimated_prompt_tokens,
-                    "max_output_tokens": max_output_tokens,
-                },
+                details=eval_details,
             )
             run._open_provider_event = (len(run.events) - 1, time.perf_counter())
             run.current_activity = eval_title
@@ -768,6 +962,87 @@ class TelemetryMonitor:
         if sel_payload is not None:
             self._notify("event", sel_payload)
         self._notify("event", eval_payload)
+
+    def record_provider_thinking(
+        self,
+        thinking: str,
+        *,
+        provider: str = "",
+        model: str = "",
+        run_id: str | None = None,
+    ) -> None:
+        """Stream live LLM internal reasoning (<think>/thinking tokens) into the open thinking step."""
+        clean_think = _truncate_text(thinking, MAX_DETAIL_TEXT)
+        if not clean_think.strip():
+            return
+        with self._lock:
+            run = self._get_run_locked(run_id)
+            if run is None:
+                return
+            run.live_thinking = clean_think
+            run.current_phase = "Thinking"
+            last_line = next((ln.strip() for ln in reversed(clean_think.splitlines()) if ln.strip()), "")
+            if last_line:
+                run.current_activity = f"LLM thinking: {last_line[:135]}"
+            updated_ev: TraceEvent | None = None
+            if run._open_provider_event is not None:
+                ev_idx, _ = run._open_provider_event
+                if 0 <= ev_idx < len(run.events):
+                    ev = run.events[ev_idx]
+                    ev.details["thinking_text"] = clean_think
+                    ev.badge = f"thinking (~{max(1, len(clean_think) // 4)} tok)"
+                    updated_ev = ev
+            payload: dict[str, Any] = {
+                "run_id": run.run_id,
+                "live_thinking": clean_think,
+                "summary": run.to_summary_dict(),
+            }
+            if updated_ev is not None:
+                payload["event"] = updated_ev.to_dict()
+                payload["updated"] = True
+        self._notify("event", payload)
+
+    @staticmethod
+    def _derive_decision_summary(
+        *,
+        tcs: list[dict[str, Any]],
+        clean_text: str,
+        clean_err: str,
+        tools_count: int,
+        conversation: bool,
+    ) -> tuple[str, str]:
+        """Infer `(parsed_action, human_decision_summary)` for LLM turn diagnostics."""
+        if clean_err:
+            return "error", f"LLM call failed: {clean_err[:200]}"
+        if tcs:
+            parts: list[str] = []
+            for tc in tcs[:4]:
+                if not isinstance(tc, dict):
+                    continue
+                nm = str(tc.get("name") or "tool")
+                args = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
+                hint = args.get("path") or args.get("command") or args.get("pattern") or args.get("query") or ""
+                parts.append(f"{nm}({str(hint)[:48]})" if hint else f"{nm}()")
+            more = f" +{len(tcs) - 4} more" if len(tcs) > 4 else ""
+            return "tool_calls", f"Model chose to invoke {len(tcs)} tool(s): {', '.join(parts)}{more}"
+        if not clean_text.strip():
+            return "empty", "Model returned an empty response with 0 tool calls."
+        parsed_action = "respond"
+        snippet = " ".join(clean_text.split())
+        try:
+            obj = json.loads(clean_text.strip())
+            if isinstance(obj, dict) and obj.get("action"):
+                parsed_action = str(obj.get("action")).strip().lower()
+                msg = str(obj.get("message") or obj.get("command") or obj.get("objective") or "").strip()
+                snippet = " ".join(msg.split()) or snippet
+        except Exception:
+            pass
+        if not conversation and tools_count > 0:
+            return (
+                parsed_action,
+                f"Model emitted `{parsed_action}` without calling any of the {tools_count} supplied tools: {snippet[:200]}",
+            )
+        return parsed_action, f"Model responded (`{parsed_action}`): {snippet[:200]}"
 
     def record_provider_end(
         self,
@@ -784,6 +1059,9 @@ class TelemetryMonitor:
         finish_reason: str = "",
         tool_calls: list[dict[str, Any]] | None = None,
         assistant_text: str = "",
+        thinking: str = "",
+        diagnostics: dict[str, Any] | None = None,
+        decision_summary: str = "",
         error: str = "",
         run_id: str | None = None,
     ) -> None:
@@ -792,10 +1070,22 @@ class TelemetryMonitor:
             if run is None:
                 return
             tcs = redact_secrets(tool_calls or [])
-            clean_text = _truncate_text(assistant_text, 1500)
+            clean_text = _truncate_text(assistant_text, 2400)
+            clean_think = _truncate_text(thinking or run.live_thinking, MAX_DETAIL_TEXT)
             clean_err = _truncate_text(error, 1000)
+            clean_diag = redact_secrets(diagnostics or {})
+            parsed_action, auto_decision = self._derive_decision_summary(
+                tcs=tcs,
+                clean_text=clean_text,
+                clean_err=clean_err,
+                tools_count=tools_count,
+                conversation=conversation,
+            )
+            final_decision = redact_secrets(decision_summary) if decision_summary else auto_decision
+            run.live_thinking = ""
+            turn_index = len(run.provider_calls) + 1
             call_record = {
-                "index": len(run.provider_calls) + 1,
+                "index": turn_index,
                 "timestamp": _now_iso(),
                 "provider": provider,
                 "model": model,
@@ -808,8 +1098,13 @@ class TelemetryMonitor:
                 "duration_text": format_duration(duration_ms),
                 "outcome": outcome,
                 "finish_reason": finish_reason,
+                "parsed_action": parsed_action,
+                "decision_summary": final_decision,
                 "tool_calls_returned": [tc.get("name", "") for tc in tcs if isinstance(tc, dict)],
                 "assistant_text_preview": clean_text[:600],
+                "thinking_preview": clean_think[:600],
+                "has_thinking": bool(clean_think.strip()),
+                "diagnostics": clean_diag,
                 "error": clean_err,
             }
             run.provider_calls.append(call_record)
@@ -826,11 +1121,13 @@ class TelemetryMonitor:
             else:
                 summary_title = f"Model response received from {provider.title()} ({model})"
 
-            details = {
+            details: dict[str, Any] = {
                 "provider": provider,
                 "model": model,
                 "outcome": outcome,
                 "finish_reason": finish_reason,
+                "parsed_action": parsed_action,
+                "decision_summary": final_decision,
                 "duration_ms": round(duration_ms, 1),
                 "prompt_chars": prompt_chars,
                 "estimated_prompt_tokens": estimated_prompt_tokens,
@@ -839,6 +1136,10 @@ class TelemetryMonitor:
                 "assistant_text": clean_text,
                 "error": clean_err,
             }
+            if clean_think:
+                details["thinking_text"] = clean_think
+            if clean_diag:
+                details["provider_diagnostics"] = clean_diag
 
             updated_ev: TraceEvent | None = None
             if run._open_provider_event is not None:
@@ -854,7 +1155,7 @@ class TelemetryMonitor:
                     elif tcs:
                         ev.badge = f"{len(tcs)} tool call(s) · {format_duration(duration_ms)}"
                     else:
-                        ev.badge = f"{outcome} · {format_duration(duration_ms)}"
+                        ev.badge = f"{parsed_action} · {format_duration(duration_ms)}"
                     ev.details.update(details)
                     updated_ev = ev
 
@@ -872,12 +1173,33 @@ class TelemetryMonitor:
                     details=details,
                 )
 
+            thought_entry = {
+                "turn": turn_index,
+                "event_seq": updated_ev.seq,
+                "timestamp": call_record["timestamp"],
+                "provider": provider,
+                "model": model,
+                "duration_text": call_record["duration_text"],
+                "outcome": outcome,
+                "finish_reason": finish_reason,
+                "parsed_action": parsed_action,
+                "decision_summary": final_decision,
+                "thinking_text": clean_think,
+                "assistant_text": clean_text,
+                "tool_calls": tcs,
+                "diagnostics": clean_diag,
+                "error": clean_err,
+            }
+            run.llm_thoughts.append(thought_entry)
+
             run.current_activity = summary_title[:160]
             payload = {
                 "run_id": run.run_id,
                 "event": updated_ev.to_dict(),
                 "updated": True,
                 "provider_call": call_record,
+                "llm_thought": thought_entry,
+                "live_thinking": "",
                 "summary": run.to_summary_dict(),
             }
         self._notify("event", payload)
@@ -1063,15 +1385,57 @@ class TelemetryMonitor:
             }
         self._notify("event", payload)
 
-    def mark_failed(self, reason: str = "", *, run_id: str | None = None) -> None:
-        """Mark the active run as failed so finishing with a fallback `respond` never reports COMPLETED."""
+    def record_failure_context(
+        self,
+        *,
+        category: str = "",
+        where: str = "",
+        summary: str = "",
+        event_seq: int | None = None,
+        run_id: str | None = None,
+    ) -> None:
+        """Attach root-cause metadata to the active run without forcing status=failed if caller overrides."""
+        with self._lock:
+            run = self._get_run_locked(run_id)
+            if run is None:
+                return
+            if category:
+                run.failure_category = str(category)
+            if where:
+                run.failure_where = redact_secrets(str(where))
+            if summary:
+                run.failure_summary = _truncate_text(summary, 1000)
+            if event_seq is not None:
+                run.failure_event_seq = int(event_seq)
+            elif run.failure_event_seq is None and run.events:
+                run.failure_event_seq = run.events[-1].seq
+
+    def mark_failed(
+        self,
+        reason: str = "",
+        *,
+        category: str = "",
+        where: str = "",
+        event_seq: int | None = None,
+        run_id: str | None = None,
+    ) -> None:
+        """Mark the active run as failed with exact root-cause metadata."""
         with self._lock:
             run = self._get_run_locked(run_id)
             if run is None:
                 return
             run._marked_failed = True
+            if category:
+                run.failure_category = str(category)
+            if where:
+                run.failure_where = redact_secrets(str(where))
+            if event_seq is not None:
+                run.failure_event_seq = int(event_seq)
+            elif run.failure_event_seq is None and run.events:
+                run.failure_event_seq = run.events[-1].seq
             if reason:
                 clean = _truncate_text(reason, 1000)
+                run.failure_summary = clean
                 if clean and clean not in run.errors:
                     run.errors.append(clean)
 
@@ -1135,25 +1499,46 @@ class TelemetryMonitor:
                     run.errors.append(clean_err)
             dur = run.duration_ms
             run.current_phase = effective_status.upper()
-            run.current_activity = f"{effective_status.title()} in {format_duration(dur)}"
+            diag = run.build_failure_diagnosis()
+            run.current_activity = (
+                f"Failed: {diag['headline']} ({format_duration(dur)})"[:160]
+                if effective_status == "failed" and diag.get("headline")
+                else f"{effective_status.title()} in {format_duration(dur)}"
+            )
+            summary_details: dict[str, Any] = {
+                "status": effective_status,
+                "final_action": run.final_action,
+                "final_command": run.final_command,
+                "final_message": run.final_message[:1500],
+                "total_duration_ms": round(dur, 1),
+                "total_tool_calls": run.total_tool_calls,
+                "total_llm_calls": len(run.provider_calls),
+                "error": _truncate_text(
+                    error
+                    or (diag["why"] if effective_status == "failed" else "")
+                    or (run.errors[-1] if effective_status == "failed" and run.errors else ""),
+                    1000,
+                ),
+            }
+            if effective_status in {"failed", "stopped"}:
+                summary_details["failure_category"] = diag.get("category", "")
+                summary_details["failure_where"] = diag.get("where", "")
+                summary_details["failure_why"] = diag.get("why", "")
+                if diag.get("suggested_fix"):
+                    summary_details["suggested_fix"] = diag["suggested_fix"]
             self._append_event_locked(
                 run,
                 category="summary",
                 kind="finish",
-                title=f"Run {effective_status} ({len(run.events)} events, {run.total_tool_calls} tool call(s))",
+                title=(
+                    f"Run {effective_status}: {diag['headline']}"
+                    if effective_status == "failed" and diag.get("headline")
+                    else f"Run {effective_status} ({len(run.events)} events, {run.total_tool_calls} tool call(s))"
+                ),
                 badge=format_duration(dur),
                 status="error" if effective_status == "failed" else ("warn" if effective_status in {"stopped", "dismissed"} else "ok"),
                 duration_ms=dur,
-                details={
-                    "status": effective_status,
-                    "final_action": run.final_action,
-                    "final_command": run.final_command,
-                    "final_message": run.final_message[:1500],
-                    "total_duration_ms": round(dur, 1),
-                    "total_tool_calls": run.total_tool_calls,
-                    "total_llm_calls": len(run.provider_calls),
-                    "error": _truncate_text(error or (run.errors[-1] if effective_status == "failed" and run.errors else ""), 1000),
-                },
+                details=summary_details,
             )
             snapshot = run.to_dict()
             # Generate report.pdf strictly in memory (never saved to disk!)

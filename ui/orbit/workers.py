@@ -103,6 +103,7 @@ class ProjectAgentWorker(QThread):
 
     def run(self):
         from ai.project_agent import AgentCancelled, ProjectAgent
+        from ai.runtime.process import process_context
 
         started = perf_counter()
         is_hybrid = self.kind in {"hybrid", "hybrid_build"}
@@ -116,14 +117,15 @@ class ProjectAgentWorker(QThread):
             hybrid=is_hybrid,
         )
         try:
-            if self.kind == "implement":
-                self.report_ready.emit(agent.implement(self.roadmap_path))
-            elif self.kind in {"build", "hybrid_build"}:
-                self.report_ready.emit(agent.build(self.task_text))
-            elif self.kind in {"change", "hybrid"}:
-                self.roadmap_ready.emit(agent.build_roadmap(self.task_text))
-            else:
-                self.answer_ready.emit(agent.answer(self.task_text))
+            with process_context(lambda: self.stopped, self.event.emit):
+                if self.kind == "implement":
+                    self.report_ready.emit(agent.implement(self.roadmap_path))
+                elif self.kind in {"build", "hybrid_build"}:
+                    self.report_ready.emit(agent.build(self.task_text))
+                elif self.kind in {"change", "hybrid"}:
+                    self.roadmap_ready.emit(agent.build_roadmap(self.task_text))
+                else:
+                    self.answer_ready.emit(agent.answer(self.task_text))
         except AgentCancelled:
             self.failed.emit("Stopped.")
         except Exception as exc:

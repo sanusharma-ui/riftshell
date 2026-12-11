@@ -147,6 +147,15 @@ class OrbitLoopUITests(unittest.TestCase):
         self.panel._show_plan(AgentAction("shell", command="files"))
         self.assertEqual(self.emitted, [])
 
+    def test_incomplete_reply_resets_controls_without_completed_label(self):
+        self.panel.task.steps = 2
+        self.panel._set_thinking(True)
+        self.panel._show_plan(AgentAction("respond", "Verification still failing.", outcome="incomplete"))
+        self.assertNotIn("Task completed", self.panel.messages[-1][1])
+        self.assertTrue(self.panel.task.stopped)
+        self.assertFalse(self.panel.stop_button.isEnabled())
+        self.assertTrue(self.panel.can_accept_input)
+
     def test_directory_change_invalidates_review(self):
         self.panel._show_plan(AgentAction("shell", command="run python check.py"))
         self.session.shell.ctx.cwd = Path.cwd().parent

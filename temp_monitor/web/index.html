@@ -58,6 +58,31 @@
       <p id="current-activity-line" class="activity-live" aria-live="polite">Run any @orbit command in RiftShell to stream live decisions, tool calls, timings, and diagnostics here.</p>
     </section>
 
+    <section id="failure-diag-card" class="failure-card" hidden aria-labelledby="failure-diag-heading">
+      <div class="failure-head">
+        <div class="failure-title-group">
+          <span id="failure-severity-pill" class="pill pill-error">FAILURE</span>
+          <h2 id="failure-diag-heading">Root Cause Diagnosis</h2>
+          <span id="failure-category-tag" class="mono-tag"></span>
+        </div>
+        <button id="jump-culprit-btn" type="button" class="btn btn-secondary btn-sm" hidden>
+          Jump to Step
+        </button>
+      </div>
+      <dl class="failure-grid">
+        <dt>Why it failed</dt>
+        <dd id="failure-why-text">—</dd>
+        <dt>Where it went wrong</dt>
+        <dd id="failure-where-text" class="mono">—</dd>
+        <dt>Suggested fix</dt>
+        <dd id="failure-fix-text">—</dd>
+      </dl>
+      <div id="failure-evidence-wrap" class="failure-evidence" hidden>
+        <h3>Diagnostic Evidence</h3>
+        <ul id="failure-evidence-list" class="simple-list"></ul>
+      </div>
+    </section>
+
     <section class="kpi-grid" aria-label="Live execution metrics">
       <article class="kpi-card">
         <span class="kpi-label">Elapsed Time</span>
@@ -97,6 +122,7 @@
 
             <div class="filter-chips" role="group" aria-label="Category filter">
               <button type="button" class="chip is-active" data-filter="all" aria-pressed="true">All</button>
+              <button type="button" class="chip" data-filter="thinking" aria-pressed="false">LLM Thinking</button>
               <button type="button" class="chip" data-filter="decisions" aria-pressed="false">Decisions</button>
               <button type="button" class="chip" data-filter="tools" aria-pressed="false">Tools</button>
               <button type="button" class="chip" data-filter="errors" aria-pressed="false">Errors</button>
@@ -124,6 +150,20 @@
       </section>
 
       <aside class="side-panels" aria-label="Diagnostic breakdowns">
+        <section class="card" aria-labelledby="thinking-heading">
+          <div class="card-head">
+            <h2 id="thinking-heading">LLM Thinking &amp; Decisions</h2>
+            <span id="thinking-count-badge" class="mono-tag">0 turns</span>
+          </div>
+          <div id="live-thinking-box" class="live-thinking-box" hidden aria-live="polite">
+            <span class="detail-label">Live LLM Thought Stream</span>
+            <pre id="live-thinking-pre" class="code-box is-thinking" tabindex="0"><code></code></pre>
+          </div>
+          <div id="llm-thoughts-list" class="thoughts-list">
+            <p class="meta-line">No LLM thoughts recorded yet.</p>
+          </div>
+        </section>
+
         <section class="card" aria-labelledby="tools-heading">
           <div class="card-head">
             <h2 id="tools-heading">Tool Usage Breakdown</h2>

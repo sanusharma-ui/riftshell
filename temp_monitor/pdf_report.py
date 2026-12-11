@@ -445,6 +445,28 @@ def build_run_report_pdf(run: dict[str, Any]) -> bytes:
         ),
     ])
 
+    # 1B. Failure & Root-Cause Diagnosis (whenever a run failed, stopped, or recorded errors)
+    fail_diag = run.get("failure_diagnosis") or {}
+    if fail_diag and (fail_diag.get("failed") or fail_diag.get("severity") in {"error", "warn"}):
+        pdf.add_section_heading("Failure & Root-Cause Diagnosis")
+        diag_rows = [
+            ("Headline", str(fail_diag.get("headline") or "-")),
+            ("Category", str(fail_diag.get("category") or "-")),
+            ("Why It Failed", str(fail_diag.get("why") or "-")),
+            ("Where It Went Wrong", str(fail_diag.get("where") or "-")),
+        ]
+        if fail_diag.get("culprit_event_seq") is not None:
+            diag_rows.append(("Culprit Step", f"Event #{fail_diag.get('culprit_event_seq')}"))
+        if fail_diag.get("suggested_fix"):
+            diag_rows.append(("Suggested Fix", str(fail_diag.get("suggested_fix"))))
+        pdf.add_kv_grid(diag_rows)
+        ev_bullets = fail_diag.get("evidence") or []
+        if ev_bullets:
+            pdf.add_paragraph("Diagnostic Evidence:", font="F2", size=8.6, rgb=(0.24, 0.29, 0.36))
+            for item in ev_bullets[:10]:
+                pdf.add_paragraph(f"- {item}", indent=8.0, size=8.1, rgb=(0.22, 0.25, 0.32))
+            pdf.add_spacer(4)
+
     # 2. Routing & AI Decision Summary
     routing = run.get("routing") or {}
     if routing:
@@ -579,6 +601,14 @@ def build_run_report_pdf(run: dict[str, Any]) -> bytes:
         details = ev.get("details") or {}
         if isinstance(details, dict):
             # Show structured arguments, reasoning/thought, output, and error cleanly
+            if details.get("decision_summary"):
+                pdf.add_paragraph("LLM Decision Interpretation:", font="F2", size=7.8, indent=10.0, rgb=(0.12, 0.36, 0.62))
+                pdf.add_paragraph(str(details["decision_summary"]), font="F1", size=8.0, indent=14.0, rgb=(0.15, 0.19, 0.26))
+
+            if details.get("thinking_text"):
+                pdf.add_paragraph("LLM Internal Thinking (<think> / Reasoning):", font="F2", size=7.8, indent=10.0, rgb=(0.42, 0.20, 0.62))
+                pdf.add_code_block(str(details["thinking_text"]), indent=14.0, max_lines=22)
+
             if details.get("arguments"):
                 try:
                     arg_dump = json.dumps(details["arguments"], ensure_ascii=False, indent=2)
@@ -588,7 +618,7 @@ def build_run_report_pdf(run: dict[str, Any]) -> bytes:
                 pdf.add_code_block(arg_dump, indent=14.0, max_lines=16)
 
             if details.get("assistant_text"):
-                pdf.add_paragraph("Model Decision / Thought Text:", font="F2", size=7.8, indent=10.0, rgb=(0.25, 0.30, 0.38))
+                pdf.add_paragraph("Model Raw Output / Decision Payload:", font="F2", size=7.8, indent=10.0, rgb=(0.25, 0.30, 0.38))
                 pdf.add_code_block(str(details["assistant_text"]), indent=14.0, max_lines=14)
 
             if details.get("output"):
@@ -599,11 +629,19 @@ def build_run_report_pdf(run: dict[str, Any]) -> bytes:
                 pdf.add_paragraph("Error Detail:", font="F2", size=7.8, indent=10.0, rgb=(0.74, 0.16, 0.18))
                 pdf.add_code_block(str(details["error"]), indent=14.0, max_lines=14)
 
+            if details.get("provider_diagnostics"):
+                try:
+                    diag_dump = json.dumps(details["provider_diagnostics"], ensure_ascii=False)
+                except Exception:
+                    diag_dump = str(details["provider_diagnostics"])
+                pdf.add_paragraph(f"Provider Diagnostics: {diag_dump[:480]}", font="F1", size=7.7, indent=10.0, rgb=(0.30, 0.36, 0.44))
+
             extra_keys = {
                 k: v
                 for k, v in details.items()
                 if k not in {
                     "arguments", "assistant_text", "output", "error", "prompt",
+                    "thinking_text", "decision_summary", "provider_diagnostics", "prompt_preview",
                     "tool_call_id", "tool_name", "call_number", "round",
                     "result_status", "duration_ms", "provider", "model",
                 }

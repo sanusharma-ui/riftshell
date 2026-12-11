@@ -15,7 +15,7 @@ import sys
 import urllib.error
 import urllib.request
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import perf_counter
 
@@ -101,6 +101,7 @@ class AgentPlanner(LocalFallbackMixin):
         self.provider_runtime = self.provider_runtime or PROVIDER_RUNTIME
         self.mode = getattr(self.config, "orbit_mode", OrbitMode())
         self._planning_calls = 0
+        self._tool_calls_in_plan = 0
         self._inspected_files: set[str] = set()
         self._truncated_files: set[str] = set()
         self._inspection_passes = 0
@@ -248,6 +249,7 @@ class AgentPlanner(LocalFallbackMixin):
         if not self._execute_mode:
             self._pending_request = None
         self._planning_calls = 0
+        self._tool_calls_in_plan = 0
         self._inspected_files.clear()
         self._truncated_files.clear()
         self._inspection_passes = 0
@@ -477,7 +479,11 @@ class AgentPlanner(LocalFallbackMixin):
         if action is None:
             details = " | ".join(errors) or "No configured provider is available."
             if mon is not None:
-                mon.mark_failed(details)
+                mon.mark_failed(
+                    details,
+                    category="provider_error",
+                    where=f"Initial planner call ({provider or self._selected_provider})",
+                )
             return self._remember_action(
                 user_text,
                 AgentAction(
@@ -486,10 +492,78 @@ class AgentPlanner(LocalFallbackMixin):
                 ),
             )
 
+        # Self-healing recovery: if the user requested a workspace change and the model returned a
+        # plain `respond` without calling ANY tool or inspecting any file, auto-inspect the directory
+        # and enter the native tool loop once so it sees real files instead of asking the user for them.
+        if (
+            workspace_action
+            and action.action == "respond"
+            and self._tool_calls_in_plan == 0
+            and not self._inspected_files
+            and self._planning_calls < self.mode.max_steps
+            and not (self.cancelled and self.cancelled())
+            and "_call_provider" not in self.__dict__
+        ):
+            from ai.providers.base import ToolCall
+
+            if mon is not None:
+                mon.record_event(
+                    category="decision",
+                    kind="recovery_nudge",
+                    title="Model replied without using workspace tools — auto-inspecting directory and nudging into tool loop",
+                    badge="auto list_dir + retry",
+                    status="warn",
+                    provider=provider or "",
+                    model=self._model_name_for_provider(provider) if provider else "",
+                    details={
+                        "reason": "workspace_action=True but Turn #1 returned `respond` with 0 tool calls",
+                        "original_reply": action.message[:800],
+                    },
+                )
+            recovery_prompt = (
+                prompt
+                + "\n\nWORKSPACE ACTION RECOVERY: You previously replied with plain text/JSON without "
+                "inspecting the project or invoking any workspace tool. Do NOT ask the user what files, "
+                "technologies, or UI framework this project uses. Review the `list_dir` tool result below, "
+                "call `read_file` on the relevant files, and stage the requested changes directly with "
+                "`edit_file` or `write_file`."
+            )
+            self._tool_calls_in_plan += 1
+            recovered_action, loop_errors, loop_provider = resolve_tool_calls_turn(
+                self,
+                base_prompt=recovery_prompt,
+                tool_calls=(ToolCall(id="auto_list_dir_1", name="list_dir", arguments={"path": "."}),),
+                preferred_provider=provider,
+            )
+            errors.extend(loop_errors)
+            if recovered_action is not None:
+                action = recovered_action
+                provider = loop_provider or provider
+
         if action.action == "inspect":
             action = self._complete_inspection(user_text, action, preferred_provider=provider)
         if workspace_action and action.action == "respond":
-            action = AgentAction("respond", (action.message.rstrip() + "\n\nRequested changes have not been confirmed as applied and verified.").strip())
+            if mon is not None:
+                model_lbl = self._model_name_for_provider(provider) if provider else "model"
+                if self._tool_calls_in_plan == 0:
+                    mon.record_failure_context(
+                        category="model_skipped_tools",
+                        where=f"Planner Turn ({provider or 'provider'}/{model_lbl}) -> 0 tools invoked",
+                        summary=(
+                            f"Workspace change requested, but {provider or 'the model'} ({model_lbl}) returned a text "
+                            "`respond` message without calling any workspace tools or editing files."
+                        ),
+                    )
+                else:
+                    mon.record_failure_context(
+                        category="no_edits_produced",
+                        where=f"Tool loop finalization ({provider or 'provider'}/{model_lbl})",
+                        summary=(
+                            f"Model ran tools in the workspace but finished with a text `respond` message "
+                            "without staging any `edit_file` or `write_file` changes."
+                        ),
+                    )
+            action = replace(action, message=(action.message.rstrip() + "\n\nRequested changes have not been confirmed as applied and verified.").strip(), outcome="incomplete")
         return self._remember_action(user_text, self._validate_action(action))
 
     def _answer_conversation(self, user_text: str) -> AgentAction | None:
@@ -670,6 +744,7 @@ class AgentPlanner(LocalFallbackMixin):
                 if self.progress:
                     self.progress(f"Waiting for {provider.title()}…")
                 if mon is not None:
+                    prompt_tail = prompt[-900:] if len(prompt) > 900 else prompt
                     mon.record_provider_start(
                         provider=provider,
                         model=model_name,
@@ -684,6 +759,8 @@ class AgentPlanner(LocalFallbackMixin):
                             if self._selected_provider != "auto"
                             else f"Priority order: {' -> '.join(providers)}"
                         ),
+                        prompt_preview=prompt_tail,
+                        messages_count=len(messages) if messages else 1,
                     )
                 try:
                     if use_custom_mock:
@@ -742,6 +819,8 @@ class AgentPlanner(LocalFallbackMixin):
                                 for tc in (turn.tool_calls or ())
                             ],
                             assistant_text=turn.text or "",
+                            thinking=str(getattr(turn, "thinking", "") or ""),
+                            diagnostics=dict(getattr(turn, "diagnostics", None) or {}),
                         )
                     failures.pop(provider, None)
                     return turn, list(failures.values()), provider
@@ -909,6 +988,7 @@ class AgentPlanner(LocalFallbackMixin):
         if not extracted_calls and not conversation and tools:
             extracted_calls = extract_json_tool_calls(turn.text)
         if extracted_calls and not conversation:
+            self._tool_calls_in_plan += len(extracted_calls)
             action, loop_errors, loop_provider = resolve_tool_calls_turn(
                 self,
                 base_prompt=prompt,
@@ -924,7 +1004,7 @@ class AgentPlanner(LocalFallbackMixin):
                 if "\n\nUser request:\n" in prompt
                 else ""
             )
-            return conversation_action(turn.text, user_text=user_req), errors, provider
+            return replace(conversation_action(turn.text, user_text=user_req), outcome="completed"), errors, provider
         return AgentAction.from_payload(extract_json_envelope(turn.text, self.command_names)), errors, provider
 
     def _configured_providers_list(self) -> list[str]:
@@ -1341,6 +1421,7 @@ class AgentPlanner(LocalFallbackMixin):
                 if env_think in {"1", "true", "yes", "on", "0", "false", "no", "off"}
                 else (False if think is None else think)
             )
+            mon = _temp_monitor()
             return call_ollama(
                 base_url=self._ollama_base_url,
                 model=self._ollama_model,
@@ -1355,6 +1436,11 @@ class AgentPlanner(LocalFallbackMixin):
                 think=resolved_think,
                 cancelled=self.cancelled,
                 on_progress=self.progress,
+                on_thinking=(
+                    (lambda txt: mon.record_provider_thinking(txt, provider="ollama", model=self._ollama_model))
+                    if mon is not None
+                    else None
+                ),
             )
         raise ValueError(f"Unsupported AI provider: {provider}")
 

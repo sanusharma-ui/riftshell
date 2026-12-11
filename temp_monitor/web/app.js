@@ -27,6 +27,20 @@
     statusPill: document.getElementById("run-status-pill"),
     modePill: document.getElementById("run-mode-pill"),
     runIdPill: document.getElementById("run-id-pill"),
+    failureCard: document.getElementById("failure-diag-card"),
+    failureSeverityPill: document.getElementById("failure-severity-pill"),
+    failureHeading: document.getElementById("failure-diag-heading"),
+    failureCategoryTag: document.getElementById("failure-category-tag"),
+    jumpCulpritBtn: document.getElementById("jump-culprit-btn"),
+    failureWhyText: document.getElementById("failure-why-text"),
+    failureWhereText: document.getElementById("failure-where-text"),
+    failureFixText: document.getElementById("failure-fix-text"),
+    failureEvidenceWrap: document.getElementById("failure-evidence-wrap"),
+    failureEvidenceList: document.getElementById("failure-evidence-list"),
+    thinkingCountBadge: document.getElementById("thinking-count-badge"),
+    liveThinkingBox: document.getElementById("live-thinking-box"),
+    liveThinkingPre: document.getElementById("live-thinking-pre"),
+    llmThoughtsList: document.getElementById("llm-thoughts-list"),
     kpiDuration: document.getElementById("kpi-duration"),
     kpiTimestamps: document.getElementById("kpi-timestamps"),
     kpiModel: document.getElementById("kpi-model"),
@@ -95,7 +109,12 @@
 
   function matchesFilter(ev) {
     const cat = state.categoryFilter;
-    if (cat === "decisions") {
+    if (cat === "thinking") {
+      const d = ev.details || {};
+      if (!["thinking", "provider"].includes(ev.category) && !d.thinking_text && !d.decision_summary) {
+        return false;
+      }
+    } else if (cat === "decisions") {
       if (!["routing", "provider", "thinking", "decision", "approval", "summary"].includes(ev.category)) {
         return false;
       }
@@ -372,12 +391,15 @@
     }
   }
 
-  function appendCodeSection(parent, heading, text, isError = false) {
+  function appendCodeSection(parent, heading, text, variant = "") {
     const lbl = document.createElement("p");
     lbl.className = "detail-label";
     lbl.textContent = heading;
     const pre = document.createElement("pre");
-    pre.className = `code-box${isError ? " is-error" : ""}`;
+    const cls = variant === true || variant === "error"
+      ? " is-error"
+      : (variant === "thinking" ? " is-thinking" : "");
+    pre.className = `code-box${cls}`;
     pre.setAttribute("role", "region");
     pre.setAttribute("aria-label", heading);
     pre.tabIndex = 0;
@@ -385,6 +407,130 @@
     code.textContent = text;
     pre.appendChild(code);
     parent.append(lbl, pre);
+  }
+
+  function renderFailureDiagnosis(run) {
+    const diag = run && run.failure_diagnosis;
+    if (!diag || (!diag.failed && diag.severity === "ok")) {
+      els.failureCard.hidden = true;
+      els.jumpCulpritBtn.hidden = true;
+      els.jumpCulpritBtn.dataset.seq = "";
+      return;
+    }
+    els.failureCard.hidden = false;
+    const isErr = diag.severity === "error" || diag.failed;
+    els.failureCard.classList.toggle("is-warn", !isErr);
+    els.failureSeverityPill.textContent = isErr ? "FAILURE ROOT CAUSE" : "WARNING";
+    els.failureSeverityPill.className = `pill ${isErr ? "pill-error" : "pill-warn"}`;
+    els.failureHeading.textContent = diag.headline || "Execution Issue Detected";
+    els.failureCategoryTag.textContent = diag.category || "diagnostic";
+    els.failureWhyText.textContent = diag.why || "—";
+    els.failureWhereText.textContent = diag.where || "—";
+    els.failureFixText.textContent = diag.suggested_fix || "Inspect the timeline step details below.";
+
+    if (diag.culprit_event_seq != null) {
+      els.jumpCulpritBtn.hidden = false;
+      els.jumpCulpritBtn.dataset.seq = String(diag.culprit_event_seq);
+      els.jumpCulpritBtn.textContent = `Jump to Step #${diag.culprit_event_seq}`;
+    } else {
+      els.jumpCulpritBtn.hidden = true;
+      els.jumpCulpritBtn.dataset.seq = "";
+    }
+
+    const evList = diag.evidence || [];
+    els.failureEvidenceList.textContent = "";
+    if (evList.length) {
+      els.failureEvidenceWrap.hidden = false;
+      for (const item of evList) {
+        const li = document.createElement("li");
+        li.textContent = String(item);
+        els.failureEvidenceList.appendChild(li);
+      }
+    } else {
+      els.failureEvidenceWrap.hidden = true;
+    }
+  }
+
+  function renderLlmThoughts(run) {
+    const live = (run && run.live_thinking) || "";
+    if (live.trim()) {
+      els.liveThinkingBox.hidden = false;
+      els.liveThinkingPre.querySelector("code").textContent = live;
+    } else {
+      els.liveThinkingBox.hidden = true;
+      els.liveThinkingPre.querySelector("code").textContent = "";
+    }
+
+    const thoughts = (run && run.llm_thoughts) || [];
+    els.thinkingCountBadge.textContent = `${thoughts.length} turn${thoughts.length === 1 ? "" : "s"}`;
+    els.llmThoughtsList.textContent = "";
+    if (!thoughts.length) {
+      const p = document.createElement("p");
+      p.className = "meta-line";
+      p.textContent = run && run.status === "running"
+        ? "Waiting for model turn response…"
+        : "No LLM turns recorded in this run.";
+      els.llmThoughtsList.appendChild(p);
+      return;
+    }
+
+    for (let i = thoughts.length - 1; i >= 0; i -= 1) {
+      const t = thoughts[i];
+      const details = document.createElement("details");
+      details.className = "thought-item";
+      const tid = `thought-${run.run_id}-${t.turn}`;
+      details.dataset.thoughtId = tid;
+      if (state.openEventIds.has(tid) || i === thoughts.length - 1) {
+        details.open = true;
+      }
+
+      const summary = document.createElement("summary");
+      const turnTag = document.createElement("span");
+      turnTag.className = "mono-tag";
+      turnTag.textContent = `Turn #${t.turn}`;
+      const modelSpan = document.createElement("span");
+      modelSpan.textContent = `${t.provider || ""}/${t.model || ""}`;
+      const actPill = document.createElement("span");
+      actPill.className = `pill ${t.error ? "pill-error" : ((t.tool_calls || []).length ? "pill-ok" : "pill-info")}`;
+      actPill.textContent = (t.tool_calls || []).length ? `${t.tool_calls.length} tools` : (t.parsed_action || t.outcome || "reply");
+      const dur = document.createElement("span");
+      dur.className = "step-duration";
+      dur.textContent = t.duration_text || "";
+      summary.append(turnTag, modelSpan, actPill, dur);
+
+      const body = document.createElement("div");
+      body.className = "thought-body";
+
+      if (t.decision_summary) {
+        const callout = document.createElement("p");
+        callout.className = "decision-callout";
+        callout.textContent = t.decision_summary;
+        body.appendChild(callout);
+      }
+      if (t.thinking_text) {
+        appendCodeSection(body, "Internal Thinking (<think> / Reasoning)", t.thinking_text, "thinking");
+      } else {
+        const note = document.createElement("p");
+        note.className = "meta-line";
+        note.textContent = "No hidden <think> tokens emitted on this turn (reasoning disabled or model returned direct output).";
+        body.appendChild(note);
+      }
+      if ((t.tool_calls || []).length) {
+        appendCodeSection(body, "Planned Tool Calls", JSON.stringify(t.tool_calls, null, 2));
+      }
+      if (t.assistant_text) {
+        appendCodeSection(body, "Raw Model Output", t.assistant_text);
+      }
+      if (t.diagnostics && Object.keys(t.diagnostics).length) {
+        appendCodeSection(body, "Provider Diagnostics", JSON.stringify(t.diagnostics, null, 2));
+      }
+      if (t.error) {
+        appendCodeSection(body, "Turn Error", t.error, "error");
+      }
+
+      details.append(summary, body);
+      els.llmThoughtsList.appendChild(details);
+    }
   }
 
   function renderTimeline(run) {
@@ -414,10 +560,13 @@
       return;
     }
 
+    const culpritSeq = run && run.failure_diagnosis ? run.failure_diagnosis.culprit_event_seq : null;
     for (const ev of filtered) {
       const details = document.createElement("details");
-      details.className = `step-item status-${ev.status || "info"}`;
+      const isCulprit = culpritSeq != null && Number(ev.seq) === Number(culpritSeq);
+      details.className = `step-item status-${ev.status || "info"}${isCulprit ? " is-culprit" : ""}`;
       details.dataset.eventId = ev.id;
+      details.dataset.seq = String(ev.seq);
       details.setAttribute("role", "listitem");
       if (state.openEventIds.has(ev.id)) {
         details.open = true;
@@ -484,22 +633,44 @@
       body.appendChild(meta);
 
       const d = ev.details || {};
+      if (d.decision_summary) {
+        const callout = document.createElement("p");
+        callout.className = "decision-callout";
+        callout.textContent = String(d.decision_summary);
+        body.appendChild(callout);
+      }
+      if (d.thinking_text) {
+        appendCodeSection(body, "LLM Internal Thinking (<think> / Reasoning)", String(d.thinking_text), "thinking");
+      }
       if (d.arguments && Object.keys(d.arguments).length) {
         appendCodeSection(body, "Tool Arguments", JSON.stringify(d.arguments, null, 2));
       }
       if (d.assistant_text) {
-        appendCodeSection(body, "AI Decision / Thought Text", String(d.assistant_text));
+        appendCodeSection(body, "AI Raw Output / Decision Payload", String(d.assistant_text));
       }
       if (d.output) {
         appendCodeSection(body, "Output / Observation", String(d.output));
       }
       if (d.error) {
-        appendCodeSection(body, "Error Details", String(d.error), true);
+        appendCodeSection(body, "Error Details", String(d.error), "error");
+      }
+      if (d.provider_diagnostics && Object.keys(d.provider_diagnostics).length) {
+        appendCodeSection(body, "Provider & Context Diagnostics", JSON.stringify(d.provider_diagnostics, null, 2));
+      }
+      if (d.prompt_preview) {
+        appendCodeSection(body, "Prompt Tail Sent to Model", String(d.prompt_preview));
       }
 
       const rest = {};
       for (const [k, v] of Object.entries(d)) {
-        if (!["arguments", "assistant_text", "output", "error"].includes(k) && v !== "" && v != null) {
+        if (
+          ![
+            "arguments", "assistant_text", "output", "error",
+            "thinking_text", "decision_summary", "provider_diagnostics", "prompt_preview",
+          ].includes(k)
+          && v !== ""
+          && v != null
+        ) {
           rest[k] = v;
         }
       }
@@ -534,6 +705,8 @@
       els.kpiLlmCalls.textContent = "0 LLM call(s)";
       els.kpiTools.textContent = "0";
       els.kpiToolHealth.textContent = "0 failed · 0 events";
+      renderFailureDiagnosis(null);
+      renderLlmThoughts(null);
       renderToolStats(null);
       renderRouting(null);
       renderFileEditStatus(null);
@@ -571,6 +744,8 @@
     els.kpiTools.textContent = String(run.total_tool_calls || 0);
     els.kpiToolHealth.textContent = `${run.total_tool_failures || 0} failed · ${run.step_count || 0} events`;
 
+    renderFailureDiagnosis(run);
+    renderLlmThoughts(run);
     renderToolStats(run);
     renderRouting(run);
     renderFileEditStatus(run);
@@ -653,6 +828,13 @@
       if (payload.provider_call) {
         run.provider_calls = run.provider_calls || [];
         run.provider_calls.push(payload.provider_call);
+      }
+      if (payload.llm_thought) {
+        run.llm_thoughts = run.llm_thoughts || [];
+        run.llm_thoughts.push(payload.llm_thought);
+      }
+      if (typeof payload.live_thinking === "string") {
+        run.live_thinking = payload.live_thinking;
       }
       if (payload.event) {
         run.events = run.events || [];
@@ -760,16 +942,49 @@
   // Track user's open/closed details across live re-renders (toggle does not bubble -> capture)
   document.addEventListener("toggle", (event) => {
     const target = event.target;
-    if (!(target instanceof HTMLDetailsElement) || !target.matches("#timeline-list > details.step-item")) {
-      return;
+    if (!(target instanceof HTMLDetailsElement)) return;
+    if (target.matches("#timeline-list > details.step-item")) {
+      const eid = target.dataset.eventId;
+      if (eid) {
+        if (target.open) state.openEventIds.add(eid);
+        else state.openEventIds.delete(eid);
+      }
+      syncToggleAllButton();
+    } else if (target.matches("#llm-thoughts-list > details.thought-item")) {
+      const tid = target.dataset.thoughtId;
+      if (tid) {
+        if (target.open) state.openEventIds.add(tid);
+        else state.openEventIds.delete(tid);
+      }
     }
-    const eid = target.dataset.eventId;
-    if (eid) {
-      if (target.open) state.openEventIds.add(eid);
-      else state.openEventIds.delete(eid);
-    }
-    syncToggleAllButton();
   }, { capture: true });
+
+  els.jumpCulpritBtn.addEventListener("click", () => {
+    const seq = els.jumpCulpritBtn.dataset.seq;
+    if (!seq) return;
+    // Reset category filter to All if the culprit step is filtered out
+    let target = els.timelineList.querySelector(`details.step-item[data-seq="${CSS.escape(seq)}"]`);
+    if (!target) {
+      state.categoryFilter = "all";
+      state.searchQuery = "";
+      els.filterInput.value = "";
+      for (const chip of document.querySelectorAll(".filter-chips .chip")) {
+        const active = chip.dataset.filter === "all";
+        chip.classList.toggle("is-active", active);
+        chip.setAttribute("aria-pressed", String(active));
+      }
+      renderTimeline(state.currentRun);
+      target = els.timelineList.querySelector(`details.step-item[data-seq="${CSS.escape(seq)}"]`);
+    }
+    if (target instanceof HTMLDetailsElement) {
+      target.open = true;
+      if (target.dataset.eventId) state.openEventIds.add(target.dataset.eventId);
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      const sum = target.querySelector("summary");
+      if (sum instanceof HTMLElement) sum.focus();
+      syncToggleAllButton();
+    }
+  });
 
   els.clearRunsBtn.addEventListener("click", async () => {
     try {

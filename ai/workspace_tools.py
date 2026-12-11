@@ -194,8 +194,8 @@ CORE_TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="write_file",
         description=(
-            "Create a new file or replace an entire file's contents. "
-            "Produces a unified diff preview for user approval with automatic backup."
+            "Create files or intentionally rewrite whole files. For existing code, read first and prefer edit_file. "
+            "Proposes a reviewed diff with backups."
         ),
         parameters={
             "type": "object",
@@ -491,6 +491,7 @@ class WorkspaceToolExecutor:
         background_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         browser_runner: Callable[[str, dict[str, Any]], str] | None = None,
         initial_plan_state: dict[str, Any] | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> None:
         self.workspace_root = workspace_root.resolve(strict=False)
         self.current_dir = current_dir.resolve(strict=False)
@@ -502,6 +503,7 @@ class WorkspaceToolExecutor:
         self.in_loop_shell = in_loop_shell
         self.shell_runner = shell_runner
         self.activity_callback = activity_callback
+        self.cancelled = cancelled
         self.http_opener = http_opener or urllib.request.urlopen
         self.task_manager = task_manager
         self.background_runner = background_runner
@@ -538,7 +540,7 @@ class WorkspaceToolExecutor:
             raise IsADirectoryError("The write target is not a file. Choose a file path.")
         if resolved not in self.original_files:
             if resolved.exists() and resolved.is_file():
-                self.original_files[resolved] = resolved.read_text(encoding="utf-8")
+                self.original_files[resolved] = resolved.read_bytes().decode("utf-8")
             else:
                 self.original_files[resolved] = None
         self.staged_files[resolved] = content
@@ -669,7 +671,10 @@ class WorkspaceToolExecutor:
                 recoverable_error=True, error_code="invalid_arguments",
             )
         try:
-            result = self._dispatch_call(name, call.arguments)
+            from ai.runtime.process import process_context
+
+            with process_context(self.cancelled, self._emit):
+                result = self._dispatch_call(name, call.arguments)
         except UnicodeError:
             return ToolStepOutcome(
                 observation=f"{name} encountered a text encoding error. Confirm the file or response encoding and current state before continuing.",
@@ -1474,6 +1479,11 @@ class WorkspaceToolExecutor:
         explanation: str,
         cont: bool,
     ) -> ToolStepOutcome:
+        original = self.original_files.get(target)
+        if original is None and target.is_file():
+            original = target.read_bytes().decode("utf-8")
+        if original and "\r\n" in original and "\n" not in original.replace("\r\n", ""):
+            updated = updated.replace("\r\n", "\n").replace("\n", "\r\n")
         self._stage_file(target, updated)
         self._emit("patch", f"Staged surgical edit to `{self._rel_display(target)}`")
         return ToolStepOutcome(

@@ -58,6 +58,8 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any] = field(default_factory=dict)
+    # Opaque provider replay data (e.g. signed Gemini steps), never UI activity.
+    provider_data: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -67,10 +69,27 @@ class ProviderTurnResult:
     text: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
     finish_reason: str = "stop"
+    thinking: str = ""
+    diagnostics: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def has_tool_calls(self) -> bool:
         return bool(self.tool_calls)
+
+
+def _split_system_user_prompt(prompt: str) -> list[dict[str, str]]:
+    """Separate Orbit system instructions from the actual user request for chat-native templates."""
+    marker = "\n\nUser request:\n"
+    idx = prompt.rfind(marker)
+    if idx > 0:
+        system_part = prompt[:idx].strip()
+        user_part = prompt[idx + len(marker):].strip()
+        if system_part and user_part:
+            return [
+                {"role": "system", "content": system_part},
+                {"role": "user", "content": user_part},
+            ]
+    return [{"role": "user", "content": prompt}]
 
 
 def format_openai_messages(
@@ -128,11 +147,14 @@ def format_ollama_chat_messages(
 ) -> list[dict[str, Any]]:
     """Convert canonical multi-turn tool messages into Ollama `/api/chat` format (dict arguments)."""
     if not messages:
-        return [{"role": "user", "content": fallback_prompt}]
+        return _split_system_user_prompt(fallback_prompt)
     formatted: list[dict[str, Any]] = []
-    for msg in messages:
+    for idx, msg in enumerate(messages):
         role = str(msg.get("role") or "user")
         content = str(msg.get("content") or "")
+        if idx == 0 and role == "user" and "\n\nUser request:\n" in content:
+            formatted.extend(_split_system_user_prompt(content))
+            continue
         if role == "assistant" and msg.get("tool_calls"):
             ollama_calls: list[dict[str, Any]] = []
             for raw_tc in msg["tool_calls"]:

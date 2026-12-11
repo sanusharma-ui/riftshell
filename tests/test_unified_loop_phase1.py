@@ -242,8 +242,8 @@ def test_prewrite_syntax_and_ast_gate_self_repairs_inside_unified_loop(tmp_path:
 
 
 def test_mixed_read_edit_virtual_staging_and_duplicate_call_loop_guard(tmp_path: Path) -> None:
-    (tmp_path / "a.py").write_text("A = 1\n", encoding="utf-8")
-    (tmp_path / "b.py").write_text("B = 2\n", encoding="utf-8")
+    (tmp_path / "a.py").write_bytes(b"A = 1\n")
+    (tmp_path / "b.py").write_bytes(b"B = 2\n")
 
     shell = Shell(start_dir=tmp_path, workspace_root=tmp_path, allow_outside_workspace=False)
     planner = AgentPlanner(

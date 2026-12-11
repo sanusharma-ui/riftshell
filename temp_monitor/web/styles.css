@@ -20,6 +20,8 @@
   --warn-soft: rgba(227, 162, 59, 0.14);
   --error: #f87171;
   --error-soft: rgba(248, 113, 113, 0.14);
+  --think: #c084fc;
+  --think-soft: rgba(192, 132, 252, 0.14);
   --pill-bg: #202837;
   --pill-cmd: #c9a77c;
   --radius: 10px;
@@ -595,6 +597,172 @@ details.step-item:not([open])::details-content {
 .code-box.is-error {
   border-color: rgba(248, 113, 113, 0.4);
   color: #fecaca;
+}
+
+.code-box.is-thinking {
+  border-color: rgba(192, 132, 252, 0.42);
+  background: rgba(28, 18, 44, 0.65);
+  color: #e9d5ff;
+}
+
+.decision-callout {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--info-soft);
+  border: 1px solid rgba(88, 166, 255, 0.32);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+/* Root-cause failure diagnosis card */
+.failure-card {
+  background: linear-gradient(135deg, rgba(248, 113, 113, 0.12), rgba(20, 25, 34, 0.96) 55%);
+  border: 1px solid rgba(248, 113, 113, 0.48);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.failure-card.is-warn {
+  background: linear-gradient(135deg, rgba(227, 162, 59, 0.12), rgba(20, 25, 34, 0.96) 55%);
+  border-color: rgba(227, 162, 59, 0.48);
+}
+
+.failure-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.failure-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.failure-title-group h2 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.failure-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: 148px minmax(0, 1fr);
+  gap: 7px 12px;
+  font-size: 13px;
+}
+
+.failure-grid dt {
+  color: var(--text-muted);
+  font-weight: 650;
+}
+
+.failure-grid dd {
+  margin: 0;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.failure-grid dd.mono {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: #fde68a;
+}
+
+.failure-evidence h3 {
+  margin: 0 0 5px;
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.failure-evidence .simple-list {
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+/* LLM Thinking & Decisions side panel */
+.live-thinking-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.thoughts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+details.thought-item {
+  border-radius: 8px;
+  border: 1px solid var(--border-soft);
+  background: var(--surface-elev);
+}
+
+details.thought-item[open] {
+  border-color: rgba(192, 132, 252, 0.35);
+}
+
+details.thought-item > summary {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+details.thought-item > summary::-webkit-details-marker {
+  display: none;
+}
+
+details.thought-item > summary::before {
+  content: "";
+  inline-size: 10px;
+  block-size: 10px;
+  flex-shrink: 0;
+  background-color: var(--think);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M4.22 5.97a.75.75 0 0 1 1.06 0L8 8.69l2.72-2.72a.75.75 0 1 1 1.06 1.06l-3.25 3.25a.75.75 0 0 1-1.06 0L4.22 7.03a.75.75 0 0 1 0-1.06z'/%3E%3C/svg%3E") no-repeat center / contain;
+  rotate: -90deg;
+}
+
+details.thought-item[open] > summary::before {
+  rotate: 0deg;
+}
+
+.thought-body {
+  padding: 4px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  border-top: 1px solid var(--border-soft);
+}
+
+details.step-item.is-culprit {
+  border-color: rgba(248, 113, 113, 0.75);
+  box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.22);
+}
+
+:where(button, a, summary, select, input):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /* Side cards */

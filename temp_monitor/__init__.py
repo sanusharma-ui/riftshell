@@ -75,6 +75,10 @@ def record_provider_start(**kwargs: Any) -> None:
     MONITOR.record_provider_start(**kwargs)
 
 
+def record_provider_thinking(thinking: str, **kwargs: Any) -> None:
+    MONITOR.record_provider_thinking(thinking, **kwargs)
+
+
 def record_provider_end(**kwargs: Any) -> None:
     MONITOR.record_provider_end(**kwargs)
 
@@ -89,6 +93,10 @@ def record_tool_end(**kwargs: Any) -> None:
 
 def mark_awaiting_approval(**kwargs: Any) -> None:
     MONITOR.mark_awaiting_approval(**kwargs)
+
+
+def record_failure_context(**kwargs: Any) -> None:
+    MONITOR.record_failure_context(**kwargs)
 
 
 def mark_failed(reason: str = "", **kwargs: Any) -> None:
@@ -124,9 +132,11 @@ __all__ = [
     "open_report_pdf",
     "open_web_panel",
     "record_event",
+    "record_failure_context",
     "record_files_applied",
     "record_provider_end",
     "record_provider_start",
+    "record_provider_thinking",
     "record_routing",
     "record_tool_end",
     "record_tool_start",

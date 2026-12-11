@@ -131,6 +131,14 @@ def call_groq(
     message = choice.message
     finish_reason = str(getattr(choice, "finish_reason", "stop") or "stop")
     text = getattr(message, "content", "") or ""
+    thinking = str(getattr(message, "reasoning", None) or getattr(message, "reasoning_content", None) or "").strip()
+    usage = getattr(response, "usage", None)
+    diag: dict[str, Any] = {"endpoint": "groq.chat.completions", "finish_reason": finish_reason}
+    if usage is not None:
+        if getattr(usage, "prompt_tokens", None) is not None:
+            diag["prompt_tokens"] = usage.prompt_tokens
+        if getattr(usage, "completion_tokens", None) is not None:
+            diag["completion_tokens"] = usage.completion_tokens
 
     calls: list[ToolCall] = []
     for raw_tc in getattr(message, "tool_calls", None) or ():
@@ -159,7 +167,13 @@ def call_groq(
     if finish_reason == "length" and not calls:
         raise OutputBudgetError(output_budget_message, partial_text=text)
     if calls:
-        return ProviderTurnResult(text=text, tool_calls=tuple(calls), finish_reason="tool_calls")
+        return ProviderTurnResult(
+            text=text,
+            tool_calls=tuple(calls),
+            finish_reason="tool_calls",
+            thinking=thinking,
+            diagnostics=diag,
+        )
     if not text.strip():
         raise RuntimeError("Groq returned an empty response.")
-    return ProviderTurnResult(text=text, finish_reason=finish_reason)
+    return ProviderTurnResult(text=text, finish_reason=finish_reason, thinking=thinking, diagnostics=diag)

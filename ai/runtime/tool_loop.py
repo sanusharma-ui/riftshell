@@ -23,6 +23,7 @@ from ai.runtime.compaction import (
     format_plan_checklist,
 )
 from ai.runtime.envelope import extract_json_envelope, extract_json_tool_calls
+from ai.runtime.recovery import RecoveryState, is_verification_command
 from ai.workspace_tools import CORE_TOOL_SPECS, WorkspaceToolExecutor
 
 
@@ -62,6 +63,10 @@ class SuspendedToolLoop:
     failed_calls: set[str] = field(default_factory=set)
     staged_version: int = 0
     consumed: bool = False
+    recovery: RecoveryState = field(default_factory=RecoveryState)
+    pending_recovery_key: str = ""
+    verification_pending: set[str] = field(default_factory=set)
+    pending_command: str = ""
 
 
 def _canonical_call_key(call: ToolCall, staged_version: int) -> str:
@@ -170,30 +175,32 @@ def resume_suspended_tool_loop(
 ) -> tuple[AgentAction | None, list[str], str | None]:
     """Resume a paused ``SuspendedToolLoop`` after user approval / terminal execution."""
     if suspended.consumed:
-        return AgentAction("respond", "This execution result was already consumed. Start a fresh request."), [], suspended.active_provider
+        return AgentAction("respond", "This execution result was already consumed. Start a fresh request.", outcome="incomplete"), [], suspended.active_provider
     current_pending = getattr(planner, "_suspended_tool_loop", None)
     if current_pending is not None and current_pending is not suspended:
-        return AgentAction("respond", "Execution result belongs to an older task; the current pending action was preserved."), [], suspended.active_provider
+        return AgentAction("respond", "Execution result belongs to an older task; the current pending action was preserved.", outcome="incomplete"), [], suspended.active_provider
     planner._suspended_tool_loop = None
     suspended.consumed = True
     current = planner.current_dir_provider() if planner.current_dir_provider else planner.config.workspace_root
     root = planner.effective_workspace_root(current) if callable(getattr(planner, "effective_workspace_root", None)) else planner.config.workspace_root
     if Path(current).resolve(strict=False) != suspended.cwd or Path(root).resolve(strict=False) != suspended.workspace_root:
-        return AgentAction("respond", "The task directory or workspace changed. Start a fresh request; queued actions were not executed."), [], suspended.active_provider
+        return AgentAction("respond", "The task directory or workspace changed. Start a fresh request; queued actions were not executed.", outcome="incomplete"), [], suspended.active_provider
     if (callable(getattr(planner, "cancelled", None)) and planner.cancelled()) or (
         last_observation.get("cancelled") is True
         or last_observation.get("approved") is False
         or last_observation.get("status") in {"cancelled", "declined", "denied"}
     ):
-        return AgentAction("respond", "Task stopped. No queued actions were executed."), [], suspended.active_provider
+        return AgentAction("respond", "Task stopped. No queued actions were executed.", outcome="stopped"), [], suspended.active_provider
     observed_kind = last_observation.get("action")
     if observed_kind and observed_kind != suspended.pending_action_kind:
-        return AgentAction("respond", "Execution result does not match the pending action. Start a fresh request."), [], suspended.active_provider
+        return AgentAction("respond", "Execution result does not match the pending action. Start a fresh request.", outcome="incomplete"), [], suspended.active_provider
     ok = last_observation.get("success") is True
     out_text = str(last_observation.get("output", "") or "").strip()
     action_kind = suspended.pending_action_kind or str(last_observation.get("action", "action"))
     status_line = f"[{action_kind} {'succeeded' if ok else 'failed'}]"
     obs_result = f"{status_line}\n{out_text}" if out_text else status_line
+    if last_observation.get("exit_code") is not None:
+        obs_result += f"\nexit_code={last_observation['exit_code']}"
 
     if suspended.pending_call_id:
         suspended.messages.append(
@@ -232,17 +239,26 @@ def resume_suspended_tool_loop(
 
     next_calls = suspended.remaining_calls
     if action_kind == "code_write":
+        if ok:
+            suspended.verification_pending.update(
+                str(path) for path in suspended.staged_files
+                if path.suffix.lower() not in {".md", ".txt", ".rst"}
+            )
         # Success reads real disk. Failure must re-inspect disk, not reuse a stale proposal.
         suspended.staged_files.clear()
         suspended.staged_raw_paths.clear()
         suspended.staged_messages.clear()
     if ok:
         suspended.staged_version += 1
+        suspended.recovery.succeed(suspended.pending_recovery_key)
+        if action_kind == "shell" and is_verification_command(suspended.pending_command):
+            suspended.verification_pending.clear()
     else:
+        hint = suspended.recovery.fail(suspended.pending_recovery_key, obs_result)
         next_calls = ()
         suspended.messages.append({"role": "user", "content": (
             "The previous action failed. Remaining queued calls were discarded. "
-            "Inspect the actual state and replan before proposing any further effects."
+            "Inspect the actual state and replan before proposing any further effects. " + hint
         )})
 
     return resolve_tool_calls_turn(
@@ -307,6 +323,7 @@ def resolve_tool_calls_turn(
         background_runner=getattr(planner, "background_runner", None),
         browser_runner=getattr(planner, "browser_runner", None),
         initial_plan_state=dict(resumed_state.plan_state) if resumed_state and resumed_state.plan_state else None,
+        cancelled=getattr(planner, "cancelled", None),
     )
 
     messages: list[dict[str, Any]] = (
@@ -340,6 +357,10 @@ def resolve_tool_calls_turn(
     call_counts: dict[str, int] = dict(resumed_state.call_counts) if resumed_state else {}
     failed_calls = set(resumed_state.failed_calls) if resumed_state else set()
     last_validation_report: tuple[int, tuple[str, ...]] | None = None
+    recovery = resumed_state.recovery if resumed_state else RecoveryState(
+        max_retries=getattr(planner.mode, "max_retries", 3)
+    )
+    verification_pending = set(resumed_state.verification_pending) if resumed_state else set()
 
     def _summarize_with_model(raw_summary: str) -> str:
         if not getattr(planner, "auto_llm_compaction", False) or _cancelled():
@@ -433,14 +454,45 @@ def resolve_tool_calls_turn(
         callback = getattr(planner, "cancelled", None)
         return bool(callable(callback) and callback())
 
-    def _stop(message: str):
+    def _stop(message: str, outcome: str = "incomplete", *, category: str = "", where: str = ""):
         planner._suspended_tool_loop = None
         if mon := _temp_monitor():
             if _cancelled():
                 mon.mark_stopped(message)
             else:
-                mon.mark_failed(message)
-        return AgentAction("respond", message), all_errors, active_provider
+                mon.mark_failed(
+                    message,
+                    category=category or ("repair_limit_reached" if outcome == "paused_limit" else ""),
+                    where=where or f"Tool loop (round {rounds_used}/{max_rounds})",
+                )
+        return AgentAction("respond", message, outcome="stopped" if _cancelled() else outcome), all_errors, active_provider
+
+    def _final(action: AgentAction):
+        if _cancelled():
+            return _incomplete()
+        pending = [item for item in executor.plan_state.get("items", [])
+                   if isinstance(item, dict) and item.get("status") not in {"done", "completed"}]
+        if recovery.unresolved or pending:
+            details = "\n".join(recovery.unresolved.values())
+            return _stop(
+                "Task incomplete: unresolved failures or unfinished plan steps remain.\n"
+                + details + "\n" + action.message,
+                category="unresolved_failures",
+                where=f"Tool loop finalization (round {rounds_used}/{max_rounds})",
+            )
+        if verification_pending:
+            return _stop(
+                "Changes were applied, but post-write verification has not been confirmed for: "
+                + ", ".join(sorted(verification_pending)) + ".\n" + action.message,
+                category="verification_pending",
+                where="Post-write verification check",
+            )
+        return replace(action, outcome="completed"), all_errors, active_provider
+
+    def _recovery_key(call: ToolCall) -> str:
+        args = call.arguments if isinstance(call.arguments, dict) else {}
+        target = args.get("path") or args.get("command") or args.get("check") or args.get("url") or ""
+        return f"{call.name}::{target}::{args.get('target', '')}"
 
     def _save_state(action: AgentAction, remaining: tuple[ToolCall, ...], call: ToolCall | None = None):
         planner._suspended_tool_loop = SuspendedToolLoop(
@@ -455,6 +507,10 @@ def resolve_tool_calls_turn(
             plan_state=dict(executor.plan_state), error_streaks=dict(error_streaks),
             rounds_used=rounds_used, call_counts=dict(call_counts), staged_version=staged_version,
             failed_calls=set(failed_calls),
+            recovery=recovery,
+            pending_recovery_key=_recovery_key(call) if call else "code_write",
+            verification_pending=set(verification_pending),
+            pending_command=action.command,
         )
 
     def _validation():
@@ -468,7 +524,12 @@ def resolve_tool_calls_turn(
             return _stop("Task stopped. No further actions will run; unapproved staged changes were not applied.")
         syntax_errors, warnings = _validation()
         if syntax_errors:
-            return _stop("Changes were not proposed because pre-write validation failed:\n" + "\n".join(syntax_errors))
+            return _stop(
+                "Changes were not proposed because pre-write validation failed:\n" + "\n".join(syntax_errors),
+                category="validation_failed",
+                where="Pre-write syntax/AST validation",
+            )
+        recovery.succeed("validation")
         review_messages = list(staged_messages)
         if warnings:
             review_messages.append("Review warnings:\n" + "\n".join(warnings))
@@ -487,9 +548,14 @@ def resolve_tool_calls_turn(
             "The selected task step budget was reached." if rounds_used >= max_rounds
             else "The next planning turn was unavailable."
         )
+        cat = "provider_error" if all_errors else ("step_budget_exhausted" if rounds_used >= max_rounds else "planning_unavailable")
         pending_note = " Staged changes have not been applied." if executor.staged_files else ""
-        return _stop("Task incomplete. No further queued actions were executed. " + detail
-                     + pending_note + " Review the results before continuing.")
+        return _stop(
+            "Task incomplete. No further queued actions were executed. " + detail
+            + pending_note + " Review the results before continuing.",
+            category=cat,
+            where=f"Tool loop (round {rounds_used}/{max_rounds})",
+        )
 
     def _turn_calls(turn) -> tuple[ToolCall, ...]:
         calls = turn.tool_calls or extract_json_tool_calls(turn.text)
@@ -511,6 +577,8 @@ def resolve_tool_calls_turn(
     deferred_calls: tuple[ToolCall, ...] = ()
     # Remaining calls are from the already counted model turn, not a fresh round.
     continuing_batch = bool(resumed_state and pending_calls)
+    if recovery.exhausted:
+        return _stop("Task paused: automatic repair limit reached.\n" + "\n".join(recovery.unresolved.values()), "paused_limit")
     if resumed_state and not pending_calls:
         turn, ok_turn = _request_next_turn()
         if not ok_turn or turn is None:
@@ -519,7 +587,7 @@ def resolve_tool_calls_turn(
         current_assistant_text = turn.text if turn.has_tool_calls else ""
         if not pending_calls:
             action = AgentAction.from_payload(extract_json_envelope(turn.text, planner.command_names))
-            return (action, all_errors, active_provider) if not _cancelled() else _incomplete()
+            return _final(action)
 
     while pending_calls and (continuing_batch or rounds_used < max_rounds):
         if _cancelled():
@@ -636,6 +704,7 @@ def resolve_tool_calls_turn(
             if outcome.proposed_action is not None:
                 prop = outcome.proposed_action
                 if prop.action == "code_write" and prop.files:
+                    recovery.succeed(_recovery_key(call))
                     executed_calls.append(call)
                     staged_version += 1
                     for fw in prop.files:
@@ -689,16 +758,30 @@ def resolve_tool_calls_turn(
             executed_calls.append(call)
             has_read_or_diag_in_round |= call_name_low != "update_plan"
             obs_text = outcome.observation or "(ok)"
+            if "exit_code" in outcome.data:
+                obs_text += f"\nexit_code={outcome.data['exit_code']}"
             args = call.arguments if isinstance(call.arguments, dict) else {}
             err_target = str(args.get("path") or args.get("command") or args.get("check") or args.get("url") or "").strip()
             err_key = f"{call_name_low}::{err_target}"
             if outcome.recoverable_error:
                 failed_calls.add(key)
+                hint = recovery.fail(_recovery_key(call), obs_text)
+                obs_text += "\n" + hint
+                executor._emit("warn", hint)
                 error_streaks[err_key] = error_streaks.get(err_key, 0) + 1
                 if error_streaks[err_key] >= 2:
                     obs_text += ("\n[Anti-loop hint] This tool failed repeatedly. Inspect the current state, "
                                  "correct the arguments or underlying problem, and do not blindly retry.")
             else:
+                recovery.succeed(_recovery_key(call))
+                if call_name_low == "run_shell" and is_verification_command(str(args.get("command", ""))):
+                    verification_pending.clear()
+                if call_name_low == "run_diagnostic" and args.get("check") in {"tests", "lint"}:
+                    target = args.get("target", "")
+                    if not target or args.get("check") == "tests":
+                        verification_pending.clear()
+                    else:
+                        verification_pending.discard(str((Path(current_dir) / target).resolve(strict=False)))
                 error_streaks.pop(err_key, None)
             if mon is not None:
                 mon.record_tool_end(
@@ -718,12 +801,15 @@ def resolve_tool_calls_turn(
 
         if executed_calls:
             messages.append({"role": "assistant", "content": current_assistant_text,
-                             "tool_calls": [{"id": c.id, "name": c.name, "arguments": c.arguments} for c in executed_calls]})
+                             "tool_calls": [{"id": c.id, "name": c.name, "arguments": c.arguments,
+                                             "provider_data": c.provider_data} for c in executed_calls]})
             messages.extend(round_tool_msgs)
             accumulated_observations.extend(round_obs)
         current_assistant_text = ""
         if _cancelled():
             return _incomplete()
+        if recovery.exhausted:
+            return _stop("Task paused: automatic repair limit reached.\n" + "\n".join(recovery.unresolved.values()), "paused_limit")
 
         if pending_effect is not None and pending_effect_call is not None:
             _save_state(pending_effect, remaining_after_effect + deferred_calls, pending_effect_call)
@@ -744,6 +830,11 @@ def resolve_tool_calls_turn(
                 validation_sig = (staged_version, tuple(issues))
                 if validation_sig != last_validation_report:
                     last_validation_report = validation_sig
+                    if syntax_errors:
+                        recovery.fail("validation", "\n".join(syntax_errors))
+                        if recovery.exhausted:
+                            return _stop("Task paused: automatic repair limit reached; invalid changes were not applied.\n"
+                                         + "\n".join(syntax_errors), "paused_limit")
                     report = ("Pre-write verification caught issues (nothing written to disk):\n"
                               + "\n".join(f"- {item}" for item in issues)
                               + "\nInspect or repair the staged files before continuing.")
@@ -760,7 +851,10 @@ def resolve_tool_calls_turn(
                             details={"issues": issues},
                         )
             elif not has_read_or_diag_in_round or remaining_after_effect or deferred_calls:
+                recovery.succeed("validation")
                 return _finish_writes(remaining_after_effect + deferred_calls)
+            if not syntax_errors:
+                recovery.succeed("validation")
 
         turn, ok_turn = _request_next_turn()
         if not ok_turn or turn is None:
@@ -772,6 +866,6 @@ def resolve_tool_calls_turn(
         if executor.staged_files:
             return _finish_writes(deferred_calls)
         action = AgentAction.from_payload(extract_json_envelope(turn.text, planner.command_names))
-        return (action, all_errors, active_provider) if not _cancelled() else _incomplete()
+        return _final(action)
 
     return _incomplete()

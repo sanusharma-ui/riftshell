@@ -461,6 +461,7 @@ def test_edit_file_matches_unique_uniform_indentation_shift_and_preserves_indent
         "</body>\n"
         "</html>\n",
         encoding="utf-8",
+        newline="\n",
     )
     ex = WorkspaceToolExecutor(workspace_root=tmp_path, current_dir=tmp_path, allow_outside_workspace=False)
 
@@ -535,6 +536,7 @@ def test_edit_file_matches_unique_uniform_indentation_shift_and_preserves_indent
         "        }\n"
         "    </script>\n",
         encoding="utf-8",
+        newline="\n",
     )
     out2 = ex.execute_call(
         ToolCall(
@@ -712,3 +714,245 @@ def test_file_edit_report_explains_whether_and_why_files_were_edited() -> None:
     assert fe_ok["status_code"] == "applied"
     assert "calc.html" in fe_ok["files_applied"]
 
+
+def test_workspace_action_recovers_from_premature_text_reply_and_splits_ollama_system_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reproduces `improve my project, make orange UI` on ollama/qwen3:14b and verifies auto-recovery."""
+    from ai.providers.base import format_ollama_chat_messages
+    from ai.query_intent import QueryIntent
+
+    (tmp_path / "index.html").write_text(
+        "<!doctype html><html><body style='background:#fff'><h1>Coffee</h1></body></html>\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "style.css").write_text("body { color: #222; }\n", encoding="utf-8")
+
+    # 1. Ollama chat formatter must split Orbit rules into `system` and the user prompt into `user`
+    split_msgs = format_ollama_chat_messages(None, "SYSTEM RULES HERE\n\nUser request:\nimprove my project, make orange UI")
+    assert len(split_msgs) == 2
+    assert split_msgs[0]["role"] == "system"
+    assert split_msgs[1] == {"role": "user", "content": "improve my project, make orange UI"}
+
+    # 2. Planner prompt includes directory preview + recovers when Turn #1 returns premature `respond`
+    mon = temp_monitor.get_monitor()
+    mon.reset()
+    modes = default_modes()
+    cfg = SimpleNamespace(
+        ai_provider="ollama",
+        ai_provider_order=("ollama",),
+        groq_api_key="",
+        groq_model="llama-3.3-70b-versatile",
+        groq_timeout_seconds=30,
+        gemini_api_key="",
+        gemini_model="gemini-3.8-flash",
+        openai_api_key="",
+        openai_model="gpt-4.1",
+        openai_base_url="",
+        openai_timeout_seconds=60,
+        ollama_base_url="http://127.0.0.1:11434",
+        ollama_model="qwen3:14b",
+        ollama_timeout_seconds=30,
+        workspace_root=tmp_path,
+        allow_outside_workspace=False,
+        ai_memory_enabled=False,
+        orbit_mode=select_mode(modes, "High"),
+        orbit_modes=modes,
+    )
+    planner = AgentPlanner(
+        config=cfg,
+        command_names=["files", "where"],
+        command_catalog=["files: list files"],
+        current_dir_provider=lambda: tmp_path,
+    )
+    planner.knowledge_brain = None
+    monkeypatch.setattr("ai.llm.classify_query", lambda _t: QueryIntent("uncertain", 0.42, 0.01))
+
+    captured_prompts: list[str] = []
+    scripted = [
+        # Turn 1: reproduces the exact failure from the diagnostic report (premature clarifying JSON respond)
+        ProviderTurnResult(
+            text=json.dumps({
+                "action": "respond",
+                "message": "To improve your project and implement an orange UI, could you provide more details?",
+            }),
+            thinking="User wants an orange UI but I did not check the files yet.",
+            diagnostics={"endpoint": "/api/chat (native tools)", "num_ctx": 12288},
+            finish_reason="stop",
+        ),
+        # Turn 2: after Orbit auto-runs list_dir and nudges into tool loop, model reads index.html
+        ProviderTurnResult(
+            text="",
+            thinking="Great, I see index.html and style.css in the directory. Let me read index.html first.",
+            tool_calls=(ToolCall(id="tc_r1", name="read_file", arguments={"path": "index.html"}),),
+            finish_reason="tool_calls",
+        ),
+        # Turn 3: model edits index.html to orange UI
+        ProviderTurnResult(
+            text="",
+            thinking="Updating body background to warm orange theme.",
+            tool_calls=(
+                ToolCall(
+                    id="tc_e1",
+                    name="edit_file",
+                    arguments={
+                        "path": "index.html",
+                        "old_text": "background:#fff",
+                        "new_text": "background:#ff7a00",
+                        "explanation": "Applied orange UI background color.",
+                    },
+                ),
+            ),
+            finish_reason="tool_calls",
+        ),
+    ]
+
+    def _fake_turn(provider, prompt, **kwargs):
+        captured_prompts.append(prompt)
+        return scripted.pop(0)
+
+    monkeypatch.setattr(planner, "_call_provider_turn", _fake_turn)
+    action = planner.plan("improve my project, make orange UI")
+
+    assert "index.html" in captured_prompts[0]
+    assert "style.css" in captured_prompts[0]
+    assert "TOOL PRIORITY" in captured_prompts[0]
+    assert action.action == "code_write"
+    assert len(action.files) == 1
+    assert "#ff7a00" in action.files[0].content
+
+    snap = mon.get_run_snapshot()
+    assert snap is not None
+    assert len(snap["llm_thoughts"]) == 3
+    assert "did not check the files yet" in snap["llm_thoughts"][0]["thinking_text"]
+    assert any(ev.get("kind") == "recovery_nudge" for ev in snap["events"])
+
+
+def test_monitor_captures_thinking_and_honest_failure_diagnosis_in_web_pdf_and_drawer() -> None:
+    from ai.providers.ollama_adapter import call_ollama
+
+    # 1. Ollama adapter preserves <think> blocks and response thinking field + diagnostics
+    fake_payload = {
+        "model": "qwen3:14b",
+        "message": {
+            "role": "assistant",
+            "content": "<think>Checking project files first.</think>\n{\"action\":\"respond\",\"message\":\"Need info.\"}",
+            "thinking": "Analyzing request scope.",
+        },
+        "done": True,
+        "done_reason": "stop",
+        "prompt_eval_count": 1200,
+        "eval_count": 48,
+    }
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def read(self):
+            return json.dumps(fake_payload).encode("utf-8")
+
+    turn = call_ollama(
+        base_url="http://127.0.0.1:11434",
+        model="qwen3:14b",
+        timeout=10,
+        prompt="improve my project",
+        urlopen=lambda req, timeout=10: _FakeResp(),
+    )
+    assert "Analyzing request scope." in turn.thinking
+    assert "Checking project files first." in turn.thinking
+    assert "<think>" not in turn.text
+    assert turn.diagnostics.get("prompt_eval_count") == 1200
+    assert turn.diagnostics.get("eval_count") == 48
+
+    # 2. Monitor failure diagnosis explains exact WHY and WHERE (never bogus "step budget reached")
+    m = TelemetryMonitor()
+    m.start_run("improve my project, make orange UI", cwd="D:/test/coffee", workspace_root="D:/test/coffee", orbit_mode="High")
+    m.record_routing(
+        query_kind="uncertain",
+        score=0.42,
+        margin=0.01,
+        workspace_action=True,
+        selected_path="native_tool_loop",
+        reason="Workspace change request routed to native tool-calling loop",
+    )
+    m.record_provider_start(provider="ollama", model="qwen3:14b", tools_count=18, prompt_chars=23765, estimated_prompt_tokens=7925)
+    m.record_provider_thinking("Let me think whether I should ask for project details...", provider="ollama", model="qwen3:14b")
+    m.record_provider_end(
+        provider="ollama",
+        model="qwen3:14b",
+        duration_ms=24000.0,
+        outcome="success",
+        tools_count=18,
+        prompt_chars=23765,
+        estimated_prompt_tokens=7925,
+        finish_reason="stop",
+        assistant_text='{"action":"respond","message":"Could you provide more details about your project?"}',
+        thinking="I am unsure of the UI framework so I will ask the user.",
+        diagnostics={"endpoint": "/api/chat (native tools)", "num_ctx": 16384},
+    )
+    snap = m.finish_run(
+        status="failed",
+        final_action="respond",
+        final_message="Could you provide more details?\n\nRequested changes have not been confirmed as applied and verified.",
+    )
+    assert snap is not None
+    diag = snap["failure_diagnosis"]
+    assert diag["failed"] is True
+    assert diag["category"] == "model_skipped_tools"
+    assert "without calling any tool" in diag["why"]
+    assert "step budget" not in snap["file_edit_report"]["reason"].lower()
+    assert diag["culprit_event_seq"] is not None
+    assert len(snap["llm_thoughts"]) == 1
+    assert "unsure of the UI framework" in snap["llm_thoughts"][0]["thinking_text"]
+
+    # 3. PDF contains root-cause diagnosis & LLM internal thinking
+    pdf_bytes, _ = m.get_report_pdf(snap["run_id"])
+    assert pdf_bytes is not None
+    pdf_text = _extract_pdf_text(pdf_bytes)
+    assert "Failure & Root-Cause Diagnosis" in pdf_text
+    assert "model_skipped_tools" in pdf_text
+    assert "LLM Internal Thinking" in pdf_text
+    assert "unsure of the UI framework" in pdf_text
+
+    # 4. Main screen drawer shows Root Cause & Thinking
+    _ = QApplication.instance() or QApplication(["drawer-fail-test", "-platform", "offscreen"])
+    drawer = OrbitActivityDrawer()
+    try:
+        drawer.sync_telemetry(snap)
+        steps_txt = drawer.activity_view.toPlainText()
+        tools_txt = drawer.tools_view.toPlainText()
+        assert "Thinking:" in steps_txt
+        assert "Why:" in steps_txt
+        assert "Where:" in steps_txt
+        assert "Root Cause:" in tools_txt
+    finally:
+        drawer.deleteLater()
+
+    # 5. Web panel HTML serves new Failure Diagnosis and LLM Thinking panels
+    srv = MonitorWebServer(m, host="127.0.0.1", port=0)
+    base = srv.start()
+    try:
+        with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+            html_doc = resp.read().decode("utf-8")
+            assert "failure-diag-card" in html_doc
+            assert "llm-thoughts-list" in html_doc
+            assert "LLM Thinking" in html_doc
+    finally:
+        srv.stop()
+
+
+def test_envelope_extracts_all_workspace_tool_names() -> None:
+    from ai.runtime.envelope import extract_json_tool_calls
+
+    calls = extract_json_tool_calls(
+        json.dumps({"action": "tool_calls", "calls": [
+            {"tool": "repo_map", "args": {"max_chars": 2000}},
+            {"tool": "glob_files", "args": {"pattern": "**/*.html"}},
+            {"tool": "update_plan", "args": {"steps": [{"title": "Inspect", "status": "in_progress"}]}},
+        ]})
+    )
+    assert [c.name for c in calls] == ["repo_map", "glob_files", "update_plan"]

@@ -79,6 +79,8 @@ class AgentAction:
     continue_after_result: bool = False
     tool: str = ""
     tool_args: dict = field(default_factory=dict)
+    # Runtime-owned outcome; never trust a model payload to declare execution success.
+    outcome: str = ""
 
     @classmethod
     def from_payload(cls, payload: dict) -> "AgentAction":

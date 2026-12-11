@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -93,28 +92,11 @@ def _run_subprocess(
     timeout: int = 30,
     max_output_chars: int = 6_000,
 ) -> tuple[int, str, float]:
+    from ai.runtime.process import run_process
+
     started = perf_counter()
-    try:
-        proc = subprocess.run(
-            argv,
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            shell=False,
-        )
-        elapsed = perf_counter() - started
-        combined = "\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part).strip()
-        if len(combined) > max_output_chars:
-            # Keep tail of tracebacks (most relevant lines are at the end)
-            combined = "...[truncated]\n" + combined[-max_output_chars:]
-        return proc.returncode, combined, elapsed
-    except subprocess.TimeoutExpired:
-        return 124, f"Command timed out after {timeout}s: {' '.join(argv)}", perf_counter() - started
-    except OSError as exc:
-        return 127, f"Could not execute {' '.join(argv)}: {exc}", perf_counter() - started
+    result = run_process(argv, cwd, timeout=timeout, max_chars=max_output_chars)
+    return result.exit_code, result.output, perf_counter() - started
 
 
 def _strip_css_non_code(content: str) -> str:

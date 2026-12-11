@@ -459,13 +459,39 @@ class OrbitActivityDrawer(QFrame):
                 f'</div>'
             )
             details = ev.get("details") or {}
+            if details.get("thinking_text"):
+                t_snip = html.escape(" ".join(str(details["thinking_text"]).split())[:220])
+                line_html += (
+                    f'<div style="margin:1px 0 3px 22px; color:#c084fc; font-family:Consolas,monospace;">'
+                    f'◌ Thinking: {t_snip}</div>'
+                )
+            if details.get("decision_summary"):
+                d_snip = html.escape(str(details["decision_summary"])[:220])
+                line_html += (
+                    f'<div style="margin:1px 0 3px 22px; color:{info_col}; font-family:Consolas,monospace;">'
+                    f'→ {d_snip}</div>'
+                )
             if st == "error" and details.get("error"):
-                err_line = html.escape(str(details["error"])[:220])
+                err_line = html.escape(str(details["error"])[:260])
                 line_html += (
                     f'<div style="margin:1px 0 4px 22px; color:{err_col}; font-family:Consolas,monospace;">'
                     f'✕ {err_line}</div>'
                 )
             rows_html.append(line_html)
+
+        fail_diag = snapshot.get("failure_diagnosis") or {}
+        if fail_diag.get("failed"):
+            f_head = html.escape(str(fail_diag.get("headline") or "Execution failed"))
+            f_why = html.escape(str(fail_diag.get("why") or ""))
+            f_where = html.escape(str(fail_diag.get("where") or ""))
+            rows_html.append(
+                f'<div style="margin:6px 0 2px; padding:6px 8px; background:#2c1418; '
+                f'border-left:3px solid {err_col}; font-family:Consolas,monospace;">'
+                f'<div style="color:{err_col}; font-weight:600;">✕ {f_head}</div>'
+                f'<div style="color:{text_col}; margin-top:2px;">Why: {f_why}</div>'
+                + (f'<div style="color:{warn_col}; margin-top:2px;">Where: {f_where}</div>' if f_where else "")
+                + '</div>'
+            )
 
         bar = self.activity_view.verticalScrollBar()
         at_bottom = bar.value() >= max(0, bar.maximum() - 8)
@@ -476,6 +502,17 @@ class OrbitActivityDrawer(QFrame):
         # 2. Live Tool Usage & Diagnostics breakdown in Tools tab
         tool_stats = snapshot.get("tool_stats") or {}
         tool_lines: list[str] = []
+        if fail_diag.get("failed"):
+            f_why = html.escape(str(fail_diag.get("why") or ""))
+            f_where = html.escape(str(fail_diag.get("where") or ""))
+            tool_lines.append(
+                f'<div style="margin-bottom:8px; padding:6px 8px; background:#2c1418; '
+                f'border-left:3px solid {err_col}; font-family:Consolas,monospace;">'
+                f'<span style="color:{err_col}; font-weight:600;">Root Cause:</span> '
+                f'<span style="color:{text_col};">{f_why}</span>'
+                + (f'<br><span style="color:{warn_col};">Where: {f_where}</span>' if f_where else "")
+                + '</div>'
+            )
         if tool_stats:
             tool_lines.append(
                 f'<div style="color:{accent_col}; font-weight:600; margin-bottom:6px;">'
@@ -515,9 +552,14 @@ class OrbitActivityDrawer(QFrame):
                 p_dur = html.escape(str(pc.get("duration_text") or "0ms"))
                 p_out = html.escape(str(pc.get("outcome") or ""))
                 p_tok = int(pc.get("estimated_prompt_tokens") or 0)
+                p_dec = html.escape(str(pc.get("decision_summary") or "")[:180])
+                p_thk = html.escape(" ".join(str(pc.get("thinking_preview") or "").split())[:180])
                 tool_lines.append(
-                    f'<div style="margin:2px 0; font-family:Consolas,monospace; color:{muted_col};">'
-                    f'◈ <span style="color:{text_col};">{p_lbl}</span> · ~{p_tok} tok · {p_dur} · {p_out}</div>'
+                    f'<div style="margin:3px 0; font-family:Consolas,monospace; color:{muted_col};">'
+                    f'◈ <span style="color:{text_col};">{p_lbl}</span> · ~{p_tok} tok · {p_dur} · {p_out}'
+                    + (f'<br>&nbsp;&nbsp;<span style="color:#c084fc;">◌ {p_thk}</span>' if p_thk else "")
+                    + (f'<br>&nbsp;&nbsp;<span style="color:{info_col};">→ {p_dec}</span>' if p_dec else "")
+                    + '</div>'
                 )
 
         self.tools_view.setHtml("".join(tool_lines))

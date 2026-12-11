@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from ai.actions import AgentAction
@@ -78,8 +78,13 @@ class AgentRun:
             return AgentAction("respond", "This task has been stopped.")
         if action.action == "respond":
             self.stopped = True
-            self._persist_finish("completed")
-            return action
+            self.pending = None
+            outcome = action.outcome or (
+                "completed" if self.planner is None and self.observations and self.observations[-1]["success"]
+                else "incomplete"
+            )
+            self._persist_finish(outcome)
+            return replace(action, outcome=outcome)
         signature = repr(
             (
                 action.action,
@@ -151,6 +156,8 @@ class AgentRun:
                 "command": action.command,
                 "paths": [f.path for f in action.files],
                 "success": bool(result.success),
+                "exit_code": getattr(result, "exit_code", None),
+                "cancelled": bool(getattr(result, "cancelled", False)),
                 "output": output_text,
             }
         )
@@ -169,13 +176,9 @@ class AgentRun:
         return True
 
     def stop(self, status: str = "") -> None:
-        was_pending = self.pending is not None
         self.stopped = True
         self.pending = None
-        resolved_status = status or (
-            "stopped" if was_pending or self.steps == 0 else "completed"
-        )
-        self._persist_finish(resolved_status)
+        self._persist_finish(status or "stopped")
 
 
 @dataclass
@@ -194,6 +197,7 @@ class AgentLoop:
     cancelled: Callable | None = None
     max_steps: int = 8
     observations: list[dict] = field(default_factory=list)
+    max_retries: int = 3
     steps: int = 0
     finished: bool = False
     _seen: set[str] = field(default_factory=set)
@@ -203,6 +207,10 @@ class AgentLoop:
         return message
 
     def run(self, first_action: AgentAction | None = None) -> str:
+        from ai.runtime.recovery import RecoveryState
+
+        recovery = RecoveryState(self.max_retries)
+        write_keys: set[str] = set()
         action = first_action if first_action is not None else self.planner.plan(self.objective)
         while not self.finished:
             if self.cancelled and self.cancelled():
@@ -230,6 +238,8 @@ class AgentLoop:
                     f"Task paused after {self.max_steps} steps. Review the results and continue if needed."
                 )
             self._seen.add(key)
+            if action.action == "code_write":
+                write_keys.add(key)
             self.steps += 1
             if self.on_progress:
                 self.on_progress(
@@ -250,10 +260,20 @@ class AgentLoop:
                     "command": action.command,
                     "paths": [f.path for f in action.files],
                     "success": bool(result.success),
+                    "exit_code": getattr(result, "exit_code", None),
                     "output": str(result.output)[-3000:],
                 }
             )
+            if not result.success:
+                recovery.fail(action.command or action.action, str(result.output))
+                if recovery.exhausted:
+                    return self._finish("Task paused: automatic repair limit reached.\n" + str(result.output))
+            elif action.action == "code_write":
+                self._seen = set(write_keys)
             if not getattr(action, "continue_after_result", False):
-                return self._finish(f"Done. {action.message}".strip())
+                return self._finish(
+                    f"Done. {action.message}".strip() if result.success
+                    else f"Task failed. {result.output}"
+                )
             action = self.planner.continue_task(self.objective, self.observations)
         return "Task completed."

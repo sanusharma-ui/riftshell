@@ -662,7 +662,7 @@ class OrbitPanel(QFrame):
         if mon := _temp_monitor():
             mon.finish_run(status="completed", final_action="respond", final_message=answer)
         if self.task:
-            self.task.stop()
+            self.task.stop(status="completed")
         self.stop_button.setEnabled(False)
         self._stream("Orbit", answer)
         self.status.setText("Ready for your next @orbit question or task.")
@@ -908,14 +908,14 @@ class OrbitPanel(QFrame):
             preview_worker.finished.connect(lambda: self._preview_finished(preview_worker))
             self._preview_worker.start()
         else:
-            self.task.stop()
+            self.task.stop(status=action.outcome or "incomplete")
             self.stop_button.setEnabled(False)
             self._set_thinking(False)
             if action.action != "respond":
                 message = "This action is not available in the desktop task runner. No action was executed."
             final_message = (
                 f"Task completed: {message}"
-                if self.task and self.task.steps > 1 and not message.startswith("Task")
+                if action.outcome == "completed" and self.task and self.task.steps > 1 and not message.startswith("Task")
                 else message
             )
             self._stream("Orbit", final_message)
@@ -923,7 +923,8 @@ class OrbitPanel(QFrame):
             finished_snap = None
             if mon := _temp_monitor():
                 finished_snap = mon.finish_run(
-                    status="completed",
+                    status=("completed" if action.outcome == "completed" else
+                            "stopped" if action.outcome in {"stopped", "paused_limit"} else "failed"),
                     final_action=action.action,
                     final_message=final_message,
                 )
@@ -1210,7 +1211,7 @@ class OrbitPanel(QFrame):
         self.executing = False
         if self.task and self.task.observe(result):
             if not continue_after_result:
-                self.task.stop()
+                self.task.stop(status="completed" if result.success else "failed")
                 self.stop_button.setEnabled(False)
                 self._set_thinking(False)
                 return False

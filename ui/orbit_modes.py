@@ -51,6 +51,7 @@ class OrbitModesDialog(QDialog):
             "file_chars": "Characters per file",
             "max_steps": "Max planning / action steps",
             "inspection_passes": "Inspection passes per task",
+            "max_retries": "Maximum automatic repair attempts",
         }
         for key, (low, high) in MODE_LIMITS.items():
             field = QSpinBox()

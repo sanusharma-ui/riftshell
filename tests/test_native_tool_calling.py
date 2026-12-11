@@ -144,7 +144,7 @@ class WorkspaceToolsAndMultiHopLoopTests(unittest.TestCase):
             root = Path(tmp)
             target_file = root / "service.py"
             original = "def connect():\n    MAX_RETRIES = 1\n    return MAX_RETRIES\n"
-            target_file.write_text(original, encoding="utf-8")
+            target_file.write_bytes(original.encode("utf-8"))
 
             shell = Shell(start_dir=root, workspace_root=root, allow_outside_workspace=False)
             planner = AgentPlanner(
@@ -402,8 +402,8 @@ class ActiveDirectoryAndLocalLLM256KTests(unittest.TestCase):
         # Simulate Gemma 4 over Colab ngrok using `<thought>` + JSON `tool_call` / `tool_calls`
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "a.py").write_text("VAL_A = 1\n", encoding="utf-8")
-            (root / "b.py").write_text("VAL_B = 2\n", encoding="utf-8")
+            (root / "a.py").write_bytes(b"VAL_A = 1\n")
+            (root / "b.py").write_bytes(b"VAL_B = 2\n")
             big_readme = "# Big Doc\n" + ("context line for 256k window\n" * 600)
             (root / "README.md").write_text(big_readme, encoding="utf-8")
 

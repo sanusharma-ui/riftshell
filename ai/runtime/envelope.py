@@ -11,7 +11,26 @@ from ai.providers.base import ToolCall
 
 _REASONING_RE = re.compile(r"<(?:think|thought)>.*?</(?:think|thought)>", re.DOTALL | re.IGNORECASE)
 _NATIVE_WORKSPACE_TOOL_NAMES: frozenset[str] = frozenset(
-    {"read_file", "list_dir", "search_code", "edit_file", "write_file", "run_shell", "check_health"}
+    {
+        "read_file",
+        "read_symbol",
+        "find_symbol",
+        "repo_map",
+        "list_dir",
+        "glob_files",
+        "search_code",
+        "edit_file",
+        "write_file",
+        "run_shell",
+        "run_diagnostic",
+        "web_fetch",
+        "start_background",
+        "check_task",
+        "stop_task",
+        "browser_action",
+        "update_plan",
+        "check_health",
+    }
 )
 
 

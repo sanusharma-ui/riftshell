@@ -101,7 +101,7 @@ def test_invalid_plan_does_not_replace_prior_plan(executor):
 def test_valid_edit_preserves_exact_whitespace(executor, tmp_path):
     target = tmp_path / "app.py"
     original = "def f():\n    return 1\n"
-    target.write_text(original, encoding="utf-8")
+    target.write_bytes(original.encode("utf-8"))
     result = executor.execute_call(ToolCall("edit", "edit_file", {
         "path": "app.py", "old_text": "    return 1", "new_text": "    return 2",
         "continue_after_result": False,

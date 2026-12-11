@@ -10,7 +10,6 @@ import os
 import re
 import shlex
 import shutil
-import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,25 +39,10 @@ _VERSION_FLAGS_BY_PROG: dict[str, frozenset[str]] = {
 
 
 def _run_safe(argv: list[str], cwd: Path, *, timeout: int = 25, max_chars: int = 4000) -> tuple[int, str]:
-    try:
-        proc = subprocess.run(
-            argv,
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            shell=False,
-        )
-        out = "\n".join(p for p in (proc.stdout.strip(), proc.stderr.strip()) if p).strip()
-        if len(out) > max_chars:
-            out = "...[truncated]\n" + out[-max_chars:]
-        return proc.returncode, out or "(no output)"
-    except subprocess.TimeoutExpired:
-        return 124, f"Diagnostic timed out after {timeout}s."
-    except OSError as exc:
-        return 127, f"Diagnostic unavailable: {exc}"
+    from ai.runtime.process import run_process
+
+    result = run_process(argv, cwd, timeout=timeout, max_chars=max_chars)
+    return result.exit_code, result.output
 
 
 @dataclass(frozen=True)

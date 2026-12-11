@@ -134,7 +134,6 @@ def test_invalid_read_arguments_return_recoverable_error(tmp_path):
     assert result.observation
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="AR-06: blocked text response persists completed status")
 def test_blocked_task_is_not_persisted_as_completed():
     store = Mock()
     store.start_run.return_value = "run-test"
@@ -150,7 +149,6 @@ def test_explicit_verification_survives_write_approval(tmp_path):
     assert action.continue_after_result and planner._suspended_tool_loop is not None
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="AR-08: Gemini discards canonical tool history")
 def test_gemini_preserves_tool_call_and_result_history():
     captured = []
 

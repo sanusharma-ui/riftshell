@@ -101,6 +101,7 @@ def call_ollama(
     think: bool | None = None,
     cancelled: Callable[[], bool] | None = None,
     on_progress: Callable[[str], None] | None = None,
+    on_thinking: Callable[[str], None] | None = None,
 ) -> ProviderTurnResult:
     """Call Ollama / OpenAI-compat endpoint over HTTP with keep-alive, bucketed KV-cache, and streaming."""
     if not model:
@@ -232,6 +233,7 @@ def call_ollama(
                 _check_http_error(resp.status, resp.reason, detail, target_url)
 
             chunks: list[str] = []
+            thinking_chunks: list[str] = []
             last_obj: dict[str, Any] = {}
             tool_calls_acc: list[Any] = []
             total_chars = 0
@@ -262,10 +264,14 @@ def call_ollama(
                     or ""
                 )
                 if think_piece:
+                    thinking_chunks.append(think_piece)
                     think_chars += len(think_piece)
-                    if on_progress and total_chars == 0 and (monotonic() - last_tick) >= 0.35:
+                    if total_chars == 0 and (monotonic() - last_tick) >= 0.35:
                         last_tick = monotonic()
-                        on_progress(f"Thinking internally (~{max(1, think_chars // 4):,} tokens)…")
+                        if on_progress:
+                            on_progress(f"Thinking internally (~{max(1, think_chars // 4):,} tokens)…")
+                        if on_thinking:
+                            on_thinking("".join(thinking_chunks))
                 piece = (
                     str(msg_part.get("content", ""))
                     if isinstance(msg_part, dict) and "response" not in obj
@@ -285,6 +291,10 @@ def call_ollama(
             close_conn = resp.will_close
             merged = dict(last_obj)
             merged["response"] = "".join(chunks)
+            if thinking_chunks:
+                merged["thinking"] = "".join(thinking_chunks)
+                if on_thinking:
+                    on_thinking(merged["thinking"])
             if tool_calls_acc:
                 merged["tool_calls"] = tool_calls_acc
             return merged
@@ -378,9 +388,21 @@ def call_ollama(
             body["think"] = resolved_think
         return body
 
+    last_call_diag: dict[str, Any] = {}
+
     def _run_generate(use_format_json: bool, *, include_num_ctx: bool = True, include_think: bool = True) -> dict[str, Any]:
         if tools and not conversation and tool_key not in _TOOLS_UNSUPPORTED and _NATIVE_TOOL_MODEL_RE.search(model):
             chat_body = _build_chat_tools_body(include_num_ctx=include_num_ctx, include_think=include_think)
+            opts = chat_body.get("options") or {}
+            last_call_diag.clear()
+            last_call_diag.update({
+                "endpoint": "/api/chat (native tools)",
+                "num_ctx": opts.get("num_ctx", "default"),
+                "num_predict": opts.get("num_predict"),
+                "think_param": chat_body.get("think"),
+                "messages_count": len(chat_body.get("messages") or []),
+                "format_json": False,
+            })
             try:
                 return _stream_generate(chat_body, target_url=chat_endpoint) if use_fast_pool else _post_json(chat_body, target_url=chat_endpoint)
             except RuntimeError as exc:
@@ -395,24 +417,66 @@ def call_ollama(
             include_num_ctx=include_num_ctx,
             include_think=include_think,
         )
+        opts = body.get("options") or {}
+        last_call_diag.clear()
+        last_call_diag.update({
+            "endpoint": "/api/generate",
+            "num_ctx": opts.get("num_ctx", "default"),
+            "num_predict": opts.get("num_predict"),
+            "think_param": body.get("think"),
+            "format_json": bool(body.get("format") == "json"),
+        })
         return _stream_generate(body) if use_fast_pool else _post_json(body)
 
-    def _finalize(text: str, calls: tuple[ToolCall, ...], empty_error: str) -> ProviderTurnResult:
-        if "<think>" in text.lower() or "<thought>" in text.lower():
-            cleaned = _REASONING_TAGS_RE.sub("", text).strip()
-            if not cleaned and re.search(r"<(?:think|thought)>", text, flags=re.IGNORECASE):
-                cleaned = re.sub(r"<(?:think|thought)>.*$", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
-            if cleaned:
-                text = cleaned
+    def _extract_inline_thinking(raw_text: str) -> tuple[str, str]:
+        thoughts: list[str] = []
+        if "<think>" in raw_text.lower() or "<thought>" in raw_text.lower():
+            for match in re.finditer(r"<(?:think|thought)>(.*?)</(?:think|thought)>", raw_text, re.DOTALL | re.IGNORECASE):
+                frag = match.group(1).strip()
+                if frag:
+                    thoughts.append(frag)
+            cleaned = _REASONING_TAGS_RE.sub("", raw_text).strip()
+            if not cleaned and re.search(r"<(?:think|thought)>", raw_text, flags=re.IGNORECASE):
+                unclosed = re.search(r"<(?:think|thought)>(.*)$", raw_text, flags=re.DOTALL | re.IGNORECASE)
+                if unclosed and unclosed.group(1).strip():
+                    thoughts.append(unclosed.group(1).strip())
+                cleaned = re.sub(r"<(?:think|thought)>.*$", "", raw_text, flags=re.DOTALL | re.IGNORECASE).strip()
+            return (cleaned or raw_text), "\n\n".join(thoughts)
+        return raw_text, ""
+
+    def _finalize(
+        text: str,
+        calls: tuple[ToolCall, ...],
+        empty_error: str,
+        *,
+        thinking: str = "",
+        diagnostics: dict[str, Any] | None = None,
+    ) -> ProviderTurnResult:
+        text, inline_think = _extract_inline_thinking(text)
+        combined_think = "\n\n".join(part for part in (thinking.strip(), inline_think.strip()) if part)
+        diag = dict(diagnostics or {})
         if not calls and tools and not conversation and text.strip():
             from ai.runtime.envelope import extract_json_tool_calls
 
             calls = extract_json_tool_calls(text)
+            if calls:
+                diag["tool_call_source"] = "json_fallback"
         if calls:
-            return ProviderTurnResult(text=text, tool_calls=calls, finish_reason="tool_calls")
+            return ProviderTurnResult(
+                text=text,
+                tool_calls=calls,
+                finish_reason="tool_calls",
+                thinking=combined_think,
+                diagnostics=diag,
+            )
         if not text.strip():
             raise RuntimeError(empty_error)
-        return ProviderTurnResult(text=text, finish_reason="stop")
+        return ProviderTurnResult(
+            text=text,
+            finish_reason="stop",
+            thinking=combined_think,
+            diagnostics=diag,
+        )
 
     def _call_openai_compat() -> ProviderTurnResult:
         compat_body: dict[str, Any] = {
@@ -532,16 +596,37 @@ def call_ollama(
         raise RuntimeError(str(response_payload["error"]))
 
     text, calls = _read_reply(response_payload)
+    thinking_text = _read_thinking(response_payload)
 
     if not text.strip() and not calls and not conversation:
         response_payload = _run_generate(use_format_json=False, include_num_ctx=True, include_think=True)
         if response_payload.get("error"):
             raise RuntimeError(str(response_payload["error"]))
         text, calls = _read_reply(response_payload)
+        retry_think = _read_thinking(response_payload)
+        if retry_think:
+            thinking_text = retry_think
+
+    diag = dict(last_call_diag)
+    for k in ("done_reason", "prompt_eval_count", "eval_count"):
+        if response_payload.get(k) is not None:
+            diag[k] = response_payload[k]
 
     if response_payload.get("done_reason") == "length" and not calls:
         raise OutputBudgetError(output_budget_message, partial_text=text)
-    return _finalize(text, calls, "Ollama returned an empty response.")
+    return _finalize(
+        text,
+        calls,
+        "Ollama returned an empty response.",
+        thinking=thinking_text,
+        diagnostics=diag,
+    )
+
+
+def _read_thinking(payload: dict[str, Any]) -> str:
+    msg = payload.get("message")
+    msg = msg if isinstance(msg, dict) else {}
+    return str(payload.get("thinking") or msg.get("thinking") or "").strip()
 
 
 def _read_reply(payload: dict[str, Any]) -> tuple[str, tuple[ToolCall, ...]]:
