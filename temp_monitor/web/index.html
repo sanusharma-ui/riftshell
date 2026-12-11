@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RiftShell Orbit · Temporary Diagnostic Control Panel</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-group">
+      <span class="brand-mark" aria-hidden="true">◈</span>
+      <div>
+        <h1>RiftShell Orbit · Diagnostic Control Panel</h1>
+        <p class="subtitle">Temporary live monitor · In-memory telemetry &amp; direct PDF export (zero disk files)</p>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <span id="conn-badge" class="pill pill-muted" role="status" aria-live="polite">Connecting…</span>
+
+      <label class="sr-only" for="run-select">Select Orbit run</label>
+      <select id="run-select" class="select-control" aria-label="Select Orbit run">
+        <option value="">No runs yet</option>
+      </select>
+
+      <a id="download-pdf-link" class="btn btn-primary" href="/api/report.pdf" download="report.pdf" aria-disabled="true">
+        Download report.pdf
+      </a>
+      <a id="download-json-link" class="btn btn-secondary" href="#" download="report.json" aria-disabled="true">
+        Export JSON
+      </a>
+      <button id="clear-runs-btn" type="button" class="btn btn-ghost">Clear</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section id="report-ready-banner" class="report-banner" hidden aria-live="polite">
+      <div class="report-banner-text">
+        <strong id="report-banner-title">Execution complete — diagnostic report.pdf is ready in memory.</strong>
+        <span id="report-banner-meta"></span>
+      </div>
+      <a id="banner-pdf-link" class="btn btn-primary" href="/api/report.pdf" download="report.pdf">
+        Download report.pdf
+      </a>
+    </section>
+
+    <section class="prompt-card" aria-labelledby="prompt-heading">
+      <div class="prompt-header">
+        <h2 id="prompt-heading">Current Request</h2>
+        <div class="prompt-meta">
+          <span id="run-status-pill" class="pill pill-muted">IDLE</span>
+          <span id="run-mode-pill" class="pill pill-subtle" hidden></span>
+          <span id="run-id-pill" class="mono-tag" hidden></span>
+        </div>
+      </div>
+      <p id="prompt-text" class="prompt-body">Waiting for an @orbit command from RiftShell…</p>
+      <p id="current-activity-line" class="activity-live" aria-live="polite">Run any @orbit command in RiftShell to stream live decisions, tool calls, timings, and diagnostics here.</p>
+    </section>
+
+    <section class="kpi-grid" aria-label="Live execution metrics">
+      <article class="kpi-card">
+        <span class="kpi-label">Elapsed Time</span>
+        <strong id="kpi-duration" class="kpi-value">0ms</strong>
+        <span id="kpi-timestamps" class="kpi-sub">Waiting…</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Active Provider &amp; Model</span>
+        <strong id="kpi-model" class="kpi-value kpi-value-sm">—</strong>
+        <span id="kpi-provider-order" class="kpi-sub">Order: —</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Current Phase</span>
+        <strong id="kpi-phase" class="kpi-value kpi-value-sm">Idle</strong>
+        <span id="kpi-llm-calls" class="kpi-sub">0 LLM call(s)</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Tool Calls</span>
+        <strong id="kpi-tools" class="kpi-value">0</strong>
+        <span id="kpi-tool-health" class="kpi-sub">0 failed · 0 events</span>
+      </article>
+    </section>
+
+    <div class="workspace-grid">
+      <section class="timeline-panel accordion" id="timeline-accordion" aria-labelledby="timeline-heading">
+        <div class="panel-header">
+          <div class="timeline-title-row">
+            <h2 id="timeline-heading">No steps recorded yet</h2>
+            <span id="timeline-counter" class="mono-tag">0 events</span>
+          </div>
+
+          <div class="timeline-controls">
+            <search class="filter-search">
+              <label class="sr-only" for="timeline-filter-input">Filter timeline events</label>
+              <input id="timeline-filter-input" type="search" placeholder="Filter tools, decisions, paths, errors…" autocomplete="off">
+            </search>
+
+            <div class="filter-chips" role="group" aria-label="Category filter">
+              <button type="button" class="chip is-active" data-filter="all" aria-pressed="true">All</button>
+              <button type="button" class="chip" data-filter="decisions" aria-pressed="false">Decisions</button>
+              <button type="button" class="chip" data-filter="tools" aria-pressed="false">Tools</button>
+              <button type="button" class="chip" data-filter="errors" aria-pressed="false">Errors</button>
+            </div>
+
+            <button
+              id="toggle-all-btn"
+              type="button"
+              class="btn btn-ghost btn-sm"
+              commandfor="timeline-accordion"
+              command="--toggle-all"
+              aria-expanded="false"
+            >
+              <span class="expand">Expand all</span>
+              <span class="collapse">Collapse all</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="timeline-list" class="timeline-list" role="list">
+          <div class="empty-state">
+            Run an <code>@orbit</code> prompt in RiftShell to watch every routing decision, model call, tool invocation, argument, output, and timing live.
+          </div>
+        </div>
+      </section>
+
+      <aside class="side-panels" aria-label="Diagnostic breakdowns">
+        <section class="card" aria-labelledby="tools-heading">
+          <div class="card-head">
+            <h2 id="tools-heading">Tool Usage Breakdown</h2>
+            <span id="tools-total-badge" class="mono-tag">0 calls</span>
+          </div>
+          <div id="tool-chips" class="tool-chip-bar"></div>
+          <div class="table-wrap">
+            <table class="diag-table">
+              <thead>
+                <tr>
+                  <th scope="col">Tool</th>
+                  <th scope="col">Calls</th>
+                  <th scope="col">OK/Err</th>
+                  <th scope="col">Time</th>
+                </tr>
+              </thead>
+              <tbody id="tool-table-body">
+                <tr><td colspan="4" class="muted-cell">No tools called yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="routing-heading">
+          <div class="card-head">
+            <h2 id="routing-heading">Routing &amp; Environment</h2>
+          </div>
+          <dl id="routing-dl" class="diag-dl">
+            <dt>Selected Path</dt><dd>—</dd>
+            <dt>Query Intent</dt><dd>—</dd>
+            <dt>Workspace</dt><dd>—</dd>
+          </dl>
+        </section>
+
+        <section class="card" aria-labelledby="providers-heading">
+          <div class="card-head">
+            <h2 id="providers-heading">Provider / LLM Calls</h2>
+            <span id="llm-total-badge" class="mono-tag">0 turns</span>
+          </div>
+          <div class="table-wrap">
+            <table class="diag-table">
+              <thead>
+                <tr>
+                  <th scope="col">#</th>
+                  <th scope="col">Model</th>
+                  <th scope="col">Time</th>
+                  <th scope="col">Outcome</th>
+                </tr>
+              </thead>
+              <tbody id="provider-table-body">
+                <tr><td colspan="4" class="muted-cell">No LLM turns yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="plan-heading">
+          <div class="card-head">
+            <h2 id="plan-heading">Plan, Files &amp; Final Output</h2>
+          </div>
+          <div id="plan-block" class="sub-block" hidden>
+            <h3>Plan Checklist</h3>
+            <ul id="plan-list" class="simple-list"></ul>
+          </div>
+          <div id="files-block" class="sub-block" hidden>
+            <h3>Workspace Files</h3>
+            <p id="files-inspected-line" class="meta-line"></p>
+            <p id="files-modified-line" class="meta-line"></p>
+          </div>
+          <div id="final-output-block" class="sub-block">
+            <h3>Final Action / Message</h3>
+            <pre id="final-output-pre" class="code-box" role="region" aria-label="Final Orbit output" tabindex="0"><code>No completed output yet.</code></pre>
+          </div>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <span>Temporary RiftShell Orbit Monitor · Delete <code>temp_monitor/</code> anytime to remove cleanly</span>
+    <span>PDF reports are generated on demand in memory — nothing is written to disk.</span>
+  </footer>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

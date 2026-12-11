@@ -11,6 +11,7 @@ import json
 import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 from ai.actions import AgentAction, FileWrite
@@ -23,6 +24,16 @@ from ai.runtime.compaction import (
 )
 from ai.runtime.envelope import extract_json_envelope, extract_json_tool_calls
 from ai.workspace_tools import CORE_TOOL_SPECS, WorkspaceToolExecutor
+
+
+def _temp_monitor():
+    """Optional temporary diagnostic monitor hook (safe to delete `temp_monitor/` anytime)."""
+    try:
+        import temp_monitor
+
+        return temp_monitor
+    except ImportError:
+        return None
 
 
 @dataclass
@@ -367,6 +378,16 @@ def resolve_tool_calls_turn(
             messages = bounded_msgs
             executor.clear_read_cache()
             executor._emit("note", "Compacted older turns into working memory to preserve context budget")
+            mon = _temp_monitor()
+            if mon is not None:
+                mon.record_event(
+                    category="decision",
+                    kind="compaction",
+                    title="Compacted older turns into working memory",
+                    badge=f"budget {planner.mode.prompt_tokens} tok",
+                    status="info",
+                    details={"message_count": len(messages), "staged_files": staged_rels},
+                )
             if len(messages) > 1 and "<compacted_working_memory>" in str(messages[1].get("content", "")):
                 compacted_mem = str(messages[1]["content"])
         elif len(accumulated_observations) > (28 if planner.mode.prompt_tokens >= 64_000 else 10):
@@ -510,12 +531,28 @@ def resolve_tool_calls_turn(
         pending_effect_call: ToolCall | None = None
         remaining_after_effect: tuple[ToolCall, ...] = ()
 
+        mon = _temp_monitor()
+
         def _skip_after_failure(rest, executed_calls, round_tool_msgs, round_obs):
             for skipped in rest:
                 skipped_text = "Not executed: an earlier tool call failed. Replan from its error before retrying this call."
                 executed_calls.append(skipped)
                 round_tool_msgs.append({"role": "tool", "tool_call_id": skipped.id, "name": skipped.name, "content": skipped_text})
                 round_obs.append({"tool_call_id": skipped.id, "tool": skipped.name, "result": skipped_text})
+                if mon is not None:
+                    mon.record_tool_start(
+                        call_id=skipped.id,
+                        tool_name=skipped.name,
+                        arguments=skipped.arguments if isinstance(skipped.arguments, dict) else {},
+                        round_num=rounds_used,
+                    )
+                    mon.record_tool_end(
+                        call_id=skipped.id,
+                        tool_name=skipped.name,
+                        status="skipped",
+                        duration_ms=0.0,
+                        observation=skipped_text,
+                    )
 
         for idx, call in enumerate(batch):
             if _cancelled():
@@ -528,6 +565,15 @@ def resolve_tool_calls_turn(
                 or call_name_low.startswith("mcp__")
             ):
                 remaining_after_effect = tuple(batch[idx:])
+                if mon is not None:
+                    mon.record_event(
+                        category="decision",
+                        kind="validation",
+                        title=f"Deferred `{call.name}` until staged file edits are reviewed & applied",
+                        badge=f"{len(executor.staged_files)} staged file(s)",
+                        status="info",
+                        details={"deferred_tools": [c.name for c in remaining_after_effect]},
+                    )
                 break
             key = _canonical_call_key(call, staged_version)
             prev_count = call_counts.get(key, 0)
@@ -540,19 +586,47 @@ def resolve_tool_calls_turn(
                 round_tool_msgs.append({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": obs_text})
                 round_obs.append({"tool_call_id": call.id, "tool": call.name, "result": obs_text})
                 has_read_or_diag_in_round = True
+                if mon is not None:
+                    mon.record_event(
+                        category="decision",
+                        kind="loop_guard",
+                        title=f"Loop guard blocked duplicate `{call.name}` call",
+                        badge=f"repeat #{prev_count + 1}",
+                        status="warn",
+                        tool_name=call.name,
+                        details={"arguments": call.arguments, "observation": obs_text},
+                    )
                 if key in failed_calls:
                     _skip_after_failure(batch[idx + 1:], executed_calls, round_tool_msgs, round_obs)
                     break
                 continue
 
+            if mon is not None:
+                mon.record_tool_start(
+                    call_id=call.id,
+                    tool_name=call.name,
+                    arguments=call.arguments if isinstance(call.arguments, dict) else {},
+                    round_num=rounds_used,
+                )
+            tool_started = perf_counter()
             try:
                 outcome = executor.execute_call(call)
             except Exception as exc:
+                tool_ms = (perf_counter() - tool_started) * 1000.0
+                if mon is not None:
+                    mon.record_tool_end(
+                        call_id=call.id,
+                        tool_name=call.name,
+                        status="error",
+                        duration_ms=tool_ms,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
                 return _stop(
                     f"Task stopped because {call.name} raised {type(exc).__name__}. "
                     "Its execution outcome may be unknown. Check the current state before retrying; "
                     "remaining calls were not executed and staged changes were not proposed."
                 )
+            tool_ms = (perf_counter() - tool_started) * 1000.0
             if outcome.proposed_action is not None:
                 prop = outcome.proposed_action
                 if prop.action == "code_write" and prop.files:
@@ -564,6 +638,16 @@ def resolve_tool_calls_turn(
                     if prop.message and prop.message not in staged_messages:
                         staged_messages.append(prop.message)
                     obs_text = f"Staged update for `{prop.files[0].path}` in memory; not applied to disk."
+                    if mon is not None:
+                        mon.record_tool_end(
+                            call_id=call.id,
+                            tool_name=call.name,
+                            status="ok",
+                            duration_ms=tool_ms,
+                            observation=obs_text,
+                            proposed_action="code_write",
+                            staged_files=[fw.path for fw in prop.files],
+                        )
                     round_tool_msgs.append({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": obs_text})
                     round_obs.append({"tool_call_id": call.id, "tool": call.name, "result": obs_text})
                     continue
@@ -571,11 +655,29 @@ def resolve_tool_calls_turn(
                     remaining_after_effect = tuple(batch[idx:])
                     # The call was only proposed, not executed; allow dispatch after approval.
                     call_counts[key] -= 1
+                    if mon is not None:
+                        mon.record_tool_end(
+                            call_id=call.id,
+                            tool_name=call.name,
+                            status="skipped",
+                            duration_ms=tool_ms,
+                            observation="Deferred until staged file edits are approved and applied.",
+                            proposed_action=prop.action,
+                        )
                     break
                 executed_calls.append(call)
                 pending_effect = replace(prop, continue_after_result=True)
                 pending_effect_call = call
                 remaining_after_effect = tuple(batch[idx + 1:])
+                if mon is not None:
+                    mon.record_tool_end(
+                        call_id=call.id,
+                        tool_name=call.name,
+                        status="proposed",
+                        duration_ms=tool_ms,
+                        observation=prop.message or prop.command or f"Proposed {prop.action}",
+                        proposed_action=prop.action,
+                    )
                 break
 
             executed_calls.append(call)
@@ -592,6 +694,15 @@ def resolve_tool_calls_turn(
                                  "correct the arguments or underlying problem, and do not blindly retry.")
             else:
                 error_streaks.pop(err_key, None)
+            if mon is not None:
+                mon.record_tool_end(
+                    call_id=call.id,
+                    tool_name=call.name,
+                    status="error" if outcome.recoverable_error else "ok",
+                    duration_ms=tool_ms,
+                    observation=obs_text,
+                    error=obs_text if outcome.recoverable_error else "",
+                )
             round_tool_msgs.append({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": obs_text})
             round_obs.append({"tool_call_id": call.id, "tool": call.name, "result": obs_text})
             if outcome.recoverable_error:
@@ -627,6 +738,15 @@ def resolve_tool_calls_turn(
                 messages.append({"role": "user", "content": report})
                 accumulated_observations.append({"tool_call_id": "validation", "tool": "validation", "result": report})
                 executor._emit("warn", f"Self-repairing {len(issues)} pre-write issue(s)")
+                if mon is not None:
+                    mon.record_event(
+                        category="decision",
+                        kind="validation",
+                        title=f"Pre-write validation triggered self-repair for {len(issues)} issue(s)",
+                        badge=f"{len(syntax_errors)} error(s), {len(new_warnings)} warning(s)",
+                        status="warn",
+                        details={"issues": issues},
+                    )
             elif not has_read_or_diag_in_round or remaining_after_effect or deferred_calls:
                 return _finish_writes(remaining_after_effect + deferred_calls)
 

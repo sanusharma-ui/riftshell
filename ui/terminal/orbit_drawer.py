@@ -1,10 +1,18 @@
-"""ui/terminal/orbit_drawer.py - Collapsible main-screen Orbit activity & code-diff window."""
+"""ui/terminal/orbit_drawer.py - Main-screen human-readable Orbit execution timeline & code-diff drawer.
+
+Displayed directly on the main terminal screen (never inside OrbitPanel) so every
+AI decision, model selection, tool invocation, tool call count, duration, and
+code diff is visible in real time.
+"""
 from __future__ import annotations
 
+import html
 import json
 import re
+from time import perf_counter
+from typing import Any
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QTextCharFormat, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
     QFrame,
@@ -19,8 +27,35 @@ from PySide6.QtWidgets import (
 )
 
 
+def _temp_monitor():
+    """Optional temporary diagnostic monitor hook (safe to delete `temp_monitor/` anytime)."""
+    try:
+        import temp_monitor
+
+        return temp_monitor
+    except ImportError:
+        return None
+
+
+def _fmt_duration(ms: float | int | None) -> str:
+    if ms is None:
+        return ""
+    total = max(0.0, float(ms))
+    if total < 1000.0:
+        return f"{int(round(total))}ms"
+    secs = total / 1000.0
+    if secs < 60.0:
+        return f"{secs:.1f}s" if secs < 10.0 else f"{int(round(secs))}s"
+    mins = int(secs // 60)
+    rem = int(round(secs % 60))
+    if rem == 60:
+        mins += 1
+        rem = 0
+    return f"{mins}m {rem}s"
+
+
 class OrbitActivityDrawer(QFrame):
-    """Collapsible HUD drawer inside TerminalSession showing live Orbit work and +/- code diffs."""
+    """Collapsible main-screen HUD inside TerminalSession showing live AI decisions, tool calls, counts, and diffs."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -31,6 +66,11 @@ class OrbitActivityDrawer(QFrame):
         self._total_removed = 0
         self._changed_files: list[str] = []
         self._theme = None
+        self._run_id: str = ""
+        self._run_started_mono: float | None = None
+        self._run_active: bool = False
+        self._telemetry_snapshot: dict[str, Any] | None = None
+        self._has_structured_telemetry: bool = False
 
         self.phase_pill = QLabel("ORBIT")
         self.phase_pill.setObjectName("approvalBadge")
@@ -49,15 +89,34 @@ class OrbitActivityDrawer(QFrame):
         self.activity_tab_btn.setChecked(True)
         self.activity_tab_btn.setCursor(Qt.PointingHandCursor)
 
+        self.tools_tab_btn = QPushButton("Tools (0)")
+        self.tools_tab_btn.setObjectName("inlinePaletteBtn")
+        self.tools_tab_btn.setCheckable(True)
+        self.tools_tab_btn.setCursor(Qt.PointingHandCursor)
+
         self.diff_tab_btn = QPushButton("Diff (0)")
         self.diff_tab_btn.setObjectName("inlinePaletteBtn")
         self.diff_tab_btn.setCheckable(True)
         self.diff_tab_btn.setCursor(Qt.PointingHandCursor)
 
+        mon_available = _temp_monitor() is not None
+        self.web_panel_btn = QPushButton("Web Panel")
+        self.web_panel_btn.setObjectName("inlinePaletteBtn")
+        self.web_panel_btn.setCursor(Qt.PointingHandCursor)
+        self.web_panel_btn.setToolTip("Open temporary live Web Control Panel in browser")
+        self.web_panel_btn.setVisible(mon_available)
+
+        self.pdf_report_btn = QPushButton("PDF Report")
+        self.pdf_report_btn.setObjectName("inlinePaletteBtn")
+        self.pdf_report_btn.setCursor(Qt.PointingHandCursor)
+        self.pdf_report_btn.setToolTip("Download in-memory diagnostic report.pdf from the web panel")
+        self.pdf_report_btn.setEnabled(False)
+        self.pdf_report_btn.setVisible(mon_available)
+
         self.toggle_btn = QPushButton("▸ Expand")
         self.toggle_btn.setObjectName("inlinePaletteBtn")
         self.toggle_btn.setCursor(Qt.PointingHandCursor)
-        self.toggle_btn.setToolTip("Expand or collapse Orbit activity and code diffs")
+        self.toggle_btn.setToolTip("Expand or collapse live Orbit execution details")
 
         self.hide_btn = QPushButton("✕")
         self.hide_btn.setObjectName("inlinePaletteBtn")
@@ -66,15 +125,25 @@ class OrbitActivityDrawer(QFrame):
         self.hide_btn.setToolTip("Hide this drawer")
 
         header = QHBoxLayout()
-        header.setContentsMargins(10, 6, 8, 6)
-        header.setSpacing(8)
+        header.setContentsMargins(10, 6, 8, 4)
+        header.setSpacing(6)
         header.addWidget(self.phase_pill)
         header.addWidget(self.status_label, 1)
         header.addWidget(self.stats_label)
         header.addWidget(self.activity_tab_btn)
+        header.addWidget(self.tools_tab_btn)
         header.addWidget(self.diff_tab_btn)
+        header.addWidget(self.web_panel_btn)
+        header.addWidget(self.pdf_report_btn)
         header.addWidget(self.toggle_btn)
         header.addWidget(self.hide_btn)
+
+        # Live compact telemetry summary bar (Provider/Model, LLM turns, Tool Call Counts)
+        self.meta_strip = QLabel("")
+        self.meta_strip.setObjectName("sessionPath")
+        self.meta_strip.setWordWrap(True)
+        self.meta_strip.setContentsMargins(12, 0, 12, 4)
+        self.meta_strip.setVisible(False)
 
         self.activity_view = QTextEdit()
         self.activity_view.setReadOnly(True)
@@ -82,7 +151,14 @@ class OrbitActivityDrawer(QFrame):
         self.activity_view.setLineWrapMode(QTextEdit.WidgetWidth)
         self.activity_view.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
         self.activity_view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.activity_view.document().setMaximumBlockCount(400)
+        self.activity_view.document().setMaximumBlockCount(600)
+
+        self.tools_view = QTextEdit()
+        self.tools_view.setReadOnly(True)
+        self.tools_view.setObjectName("terminalOutput")
+        self.tools_view.setLineWrapMode(QTextEdit.WidgetWidth)
+        self.tools_view.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        self.tools_view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
         self.diff_view = QTextEdit()
         self.diff_view.setReadOnly(True)
@@ -92,6 +168,7 @@ class OrbitActivityDrawer(QFrame):
 
         self.stack = QStackedWidget()
         self.stack.addWidget(self.activity_view)
+        self.stack.addWidget(self.tools_view)
         self.stack.addWidget(self.diff_view)
 
         self.body = QWidget()
@@ -99,8 +176,8 @@ class OrbitActivityDrawer(QFrame):
         body_layout.setContentsMargins(8, 0, 8, 8)
         body_layout.setSpacing(4)
         body_layout.addWidget(self.stack)
-        self.body.setMinimumHeight(170)
-        self.body.setMaximumHeight(260)
+        self.body.setMinimumHeight(190)
+        self.body.setMaximumHeight(320)
         self.body.setVisible(False)
 
         self.progress_bar = QProgressBar()
@@ -114,11 +191,19 @@ class OrbitActivityDrawer(QFrame):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
         root.addLayout(header)
+        root.addWidget(self.meta_strip)
         root.addWidget(self.progress_bar)
         root.addWidget(self.body)
 
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(1000)
+        self._elapsed_timer.timeout.connect(self._tick_elapsed)
+
         self.activity_tab_btn.clicked.connect(lambda: self.select_tab("activity"))
+        self.tools_tab_btn.clicked.connect(lambda: self.select_tab("tools"))
         self.diff_tab_btn.clicked.connect(lambda: self.select_tab("diff"))
+        self.web_panel_btn.clicked.connect(self._open_web_panel)
+        self.pdf_report_btn.clicked.connect(self._open_pdf_report)
         self.toggle_btn.clicked.connect(self.toggle_expanded)
         self.hide_btn.clicked.connect(self._hide_drawer)
         self.setVisible(False)
@@ -127,9 +212,22 @@ class OrbitActivityDrawer(QFrame):
     def is_expanded(self) -> bool:
         return self._expanded
 
+    def _open_web_panel(self) -> None:
+        mon = _temp_monitor()
+        if mon is not None:
+            url = mon.open_web_panel()
+            if url:
+                self.web_panel_btn.setToolTip(f"Web Control Panel: {url}")
+
+    def _open_pdf_report(self) -> None:
+        mon = _temp_monitor()
+        if mon is not None:
+            mon.open_report_pdf(self._run_id or None)
+
     def apply_theme(self, theme, font: QFont) -> None:
         self._theme = theme
         self.activity_view.setFont(font)
+        self.tools_view.setFont(font)
         self.diff_view.setFont(font)
         bg = theme.panel if theme.panel != "transparent" else "#1E2127"
         self.setStyleSheet(
@@ -139,28 +237,51 @@ class OrbitActivityDrawer(QFrame):
             f"border-radius: 10px;"
             f"}}"
         )
+        if self._telemetry_snapshot is not None:
+            self._render_telemetry_views(self._telemetry_snapshot)
 
     def reset_run(self, headline: str = "Working…") -> None:
         self._total_added = 0
         self._total_removed = 0
         self._changed_files.clear()
+        self._telemetry_snapshot = None
+        self._has_structured_telemetry = False
+        self._run_id = ""
+        self._run_started_mono = perf_counter()
+        self._run_active = True
         self.activity_view.clear()
+        self.tools_view.clear()
         self.diff_view.clear()
         self.stats_label.setText("")
         self.stats_label.setVisible(False)
+        self.meta_strip.setText("")
+        self.meta_strip.setVisible(False)
+        self.tools_tab_btn.setText("Tools (0)")
         self.diff_tab_btn.setText("Diff (0)")
+        self.pdf_report_btn.setEnabled(False)
         self.phase_pill.setText("WORKING")
         self.status_label.setText(headline[:120])
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(10)
         self.progress_bar.setVisible(True)
+        self._elapsed_timer.start()
         self.select_tab("activity")
         self.set_expanded(True)
         self.setVisible(True)
 
+    def _tick_elapsed(self) -> None:
+        if not self._run_active or self._run_started_mono is None:
+            self._elapsed_timer.stop()
+            return
+        if self._telemetry_snapshot is not None:
+            elapsed = (perf_counter() - self._run_started_mono) * 1000.0
+            step_count = len(self._telemetry_snapshot.get("events") or ())
+            cur_act = str(self._telemetry_snapshot.get("current_activity") or "Working...")
+            self.status_label.setText(f"Running {step_count} step(s) · {_fmt_duration(elapsed)} — {cur_act}"[:140])
+
     def set_stream_status(self, text: str) -> None:
         if text:
-            self.status_label.setText(text[:120])
+            self.status_label.setText(text[:130])
             self.setVisible(True)
 
     def set_expanded(self, expanded: bool) -> None:
@@ -176,13 +297,225 @@ class OrbitActivityDrawer(QFrame):
         self.setVisible(False)
 
     def select_tab(self, tab: str) -> None:
-        self._active_tab = "diff" if tab == "diff" else "activity"
-        is_diff = self._active_tab == "diff"
-        self.stack.setCurrentWidget(self.diff_view if is_diff else self.activity_view)
-        self.activity_tab_btn.setChecked(not is_diff)
-        self.diff_tab_btn.setChecked(is_diff)
+        if tab == "diff":
+            self._active_tab = "diff"
+            self.stack.setCurrentWidget(self.diff_view)
+        elif tab == "tools":
+            self._active_tab = "tools"
+            self.stack.setCurrentWidget(self.tools_view)
+        else:
+            self._active_tab = "activity"
+            self.stack.setCurrentWidget(self.activity_view)
+        self.activity_tab_btn.setChecked(self._active_tab == "activity")
+        self.tools_tab_btn.setChecked(self._active_tab == "tools")
+        self.diff_tab_btn.setChecked(self._active_tab == "diff")
         if not self._expanded:
             self.set_expanded(True)
+
+    def sync_telemetry(self, snapshot: dict[str, Any]) -> None:
+        """Render rich structured live telemetry directly onto the main screen drawer."""
+        if not isinstance(snapshot, dict):
+            return
+        self._telemetry_snapshot = snapshot
+        self._has_structured_telemetry = True
+        self._run_id = str(snapshot.get("run_id") or "")
+        status = str(snapshot.get("status") or "running").lower()
+        self._run_active = status == "running"
+        if self._run_active:
+            if self._run_started_mono is None:
+                self._run_started_mono = perf_counter() - float(snapshot.get("duration_ms") or 0.0) / 1000.0
+            if not self._elapsed_timer.isActive():
+                self._elapsed_timer.start()
+        else:
+            self._elapsed_timer.stop()
+
+        if self.isHidden():
+            self.setVisible(True)
+            self.set_expanded(True)
+
+        phase_label = {
+            "running": str(snapshot.get("current_phase") or "WORKING").upper()[:16],
+            "awaiting_approval": "APPROVAL",
+            "completed": "DONE",
+            "failed": "FAILED",
+            "stopped": "STOPPED",
+            "dismissed": "DISMISSED",
+        }.get(status, status.upper()[:16])
+        self.phase_pill.setText(phase_label)
+
+        events = snapshot.get("events") or []
+        dur_txt = str(snapshot.get("duration_text") or _fmt_duration(snapshot.get("duration_ms") or 0))
+        if status == "running":
+            cur = str(snapshot.get("current_activity") or "Thinking...")
+            self.status_label.setText(f"Running {len(events)} step(s) · {dur_txt} — {cur}"[:140])
+            prog = min(92, max(12, 12 + len(events) * 6))
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(prog)
+        elif status == "awaiting_approval":
+            self.status_label.setText(f"Paused for approval · {len(events)} step(s) in {dur_txt}"[:140])
+            self.progress_bar.setValue(85)
+        else:
+            verb = "Completed" if status == "completed" else status.title()
+            self.status_label.setText(f"{verb} {len(events)} step(s) in {dur_txt}"[:140])
+            self.progress_bar.setValue(100)
+
+        total_tools = int(snapshot.get("total_tool_calls") or 0)
+        self.tools_tab_btn.setText(f"Tools ({total_tools})")
+
+        # Enable direct in-memory PDF download button as soon as run has data / completes
+        if self.pdf_report_btn.isVisible():
+            self.pdf_report_btn.setEnabled(bool(self._run_id))
+            if status != "running":
+                self.pdf_report_btn.setText("Download report.pdf")
+            else:
+                self.pdf_report_btn.setText("PDF Snapshot")
+
+        # Update compact live telemetry bar (active provider/model, LLM turns, tool counts)
+        meta_parts: list[str] = []
+        prov = str(snapshot.get("active_provider") or "").strip()
+        model = str(snapshot.get("active_model") or "").strip()
+        if prov or model:
+            meta_parts.append(f"Model: {prov.title() if prov else 'Local'} ({model or 'default'})")
+        llm_calls = int(snapshot.get("llm_call_count") or 0)
+        if llm_calls:
+            meta_parts.append(f"LLM: {llm_calls}")
+        tool_stats = snapshot.get("tool_stats") or {}
+        if tool_stats:
+            top_tools = [f"{name} ×{st.get('calls', 0)}" for name, st in list(tool_stats.items())[:6]]
+            more = f" +{len(tool_stats) - 6}" if len(tool_stats) > 6 else ""
+            meta_parts.append(f"Tools ({total_tools}): " + " · ".join(top_tools) + more)
+        if meta_parts:
+            self.meta_strip.setText("   |   ".join(meta_parts))
+            self.meta_strip.setVisible(True)
+
+        self._render_telemetry_views(snapshot)
+
+    def _render_telemetry_views(self, snapshot: dict[str, Any]) -> None:
+        theme = self._theme
+        text_col = theme.text if theme else "#E6EDF3"
+        muted_col = theme.textMuted if theme else "#93A1B5"
+        accent_col = theme.accent if theme else "#14B88A"
+        info_col = theme.accent_alt if theme else "#58A6FF"
+        ok_col = theme.success if theme else "#34D399"
+        err_col = theme.danger if theme else "#F87171"
+        warn_col = "#E3A23B"
+
+        # 1. Human-readable screenshot-style vertical timeline in Steps tab
+        events = snapshot.get("events") or []
+        rows_html: list[str] = []
+        for ev in events:
+            st = str(ev.get("status") or "info").lower()
+            cat = str(ev.get("category") or "info").lower()
+            if st == "error":
+                glyph, col = "✕", err_col
+            elif cat == "shell":
+                glyph, col = "❯", accent_col
+            elif cat in {"provider", "thinking"}:
+                glyph, col = "◈", info_col
+            elif cat == "routing":
+                glyph, col = "›", info_col
+            elif cat == "file":
+                glyph, col = "⚡", accent_col
+            elif cat == "approval":
+                glyph, col = "△", warn_col
+            elif cat == "tool":
+                glyph, col = "⚙", accent_col
+            elif st == "ok":
+                glyph, col = "✓", ok_col
+            else:
+                glyph, col = "•", muted_col
+
+            title = html.escape(str(ev.get("title") or ""))
+            badge = str(ev.get("badge") or "").strip()
+            badge_html = (
+                f'&nbsp;<span style="background:#10151e; color:#d2b185; '
+                f'font-family:Consolas,monospace; padding:1px 5px;">{html.escape(badge)}</span>'
+                if badge
+                else ""
+            )
+            tname = str(ev.get("tool_name") or "")
+            tidx = ev.get("tool_call_index")
+            count_html = (
+                f'&nbsp;<span style="color:{info_col}; font-family:Consolas,monospace;">[{html.escape(tname)} #{tidx}]</span>'
+                if tname and tidx
+                else ""
+            )
+            dur = str(ev.get("duration_text") or "")
+            dur_html = (
+                f'&nbsp;<span style="color:{muted_col};">- {html.escape(dur)}</span>'
+                if dur
+                else (f'&nbsp;<span style="color:{info_col};">running...</span>' if st == "running" else "")
+            )
+            line_html = (
+                f'<div style="margin:3px 0; padding-left:8px; border-left:2px solid #263042;">'
+                f'<span style="color:{col}; font-weight:600;">{glyph}</span>&nbsp;&nbsp;'
+                f'<span style="color:{text_col};">{title}</span>'
+                f'{badge_html}{count_html}{dur_html}'
+                f'</div>'
+            )
+            details = ev.get("details") or {}
+            if st == "error" and details.get("error"):
+                err_line = html.escape(str(details["error"])[:220])
+                line_html += (
+                    f'<div style="margin:1px 0 4px 22px; color:{err_col}; font-family:Consolas,monospace;">'
+                    f'✕ {err_line}</div>'
+                )
+            rows_html.append(line_html)
+
+        bar = self.activity_view.verticalScrollBar()
+        at_bottom = bar.value() >= max(0, bar.maximum() - 8)
+        self.activity_view.setHtml("".join(rows_html) if rows_html else f'<span style="color:{muted_col};">Starting…</span>')
+        if at_bottom:
+            bar.setValue(bar.maximum())
+
+        # 2. Live Tool Usage & Diagnostics breakdown in Tools tab
+        tool_stats = snapshot.get("tool_stats") or {}
+        tool_lines: list[str] = []
+        if tool_stats:
+            tool_lines.append(
+                f'<div style="color:{accent_col}; font-weight:600; margin-bottom:6px;">'
+                f'Tool Usage Summary ({snapshot.get("total_tool_calls", 0)} total calls · '
+                f'{snapshot.get("total_tool_failures", 0)} failed)</div>'
+            )
+            for name, st in tool_stats.items():
+                calls = st.get("calls", 0)
+                ok = st.get("succeeded", 0)
+                fail = st.get("failed", 0)
+                skip = st.get("skipped", 0)
+                tot = html.escape(str(st.get("total_text") or "0ms"))
+                avg = html.escape(str(st.get("avg_text") or "0ms"))
+                last_b = html.escape(str(st.get("last_badge") or ""))
+                fail_html = f' <span style="color:{err_col};">({fail} failed)</span>' if fail else ""
+                skip_html = f' <span style="color:{warn_col};">({skip} skipped)</span>' if skip else ""
+                tool_lines.append(
+                    f'<div style="margin:3px 0; font-family:Consolas,monospace;">'
+                    f'<span style="color:{text_col}; font-weight:600;">⚙ {html.escape(name)}</span>'
+                    f' &nbsp;×<b>{calls}</b> &nbsp;·&nbsp; '
+                    f'<span style="color:{ok_col};">{ok} ok</span>{fail_html}{skip_html}'
+                    f' &nbsp;·&nbsp; <span style="color:{muted_col};">total {tot} (avg {avg})</span>'
+                    + (f'<br><span style="color:{muted_col};">&nbsp;&nbsp;&nbsp;last: {last_b}</span>' if last_b else "")
+                    + "</div>"
+                )
+        else:
+            tool_lines.append(f'<div style="color:{muted_col};">No tools called yet in this run.</div>')
+
+        prov_calls = snapshot.get("provider_calls") or []
+        if prov_calls:
+            tool_lines.append(
+                f'<div style="color:{info_col}; font-weight:600; margin-top:10px; margin-bottom:4px;">'
+                f'LLM Turns ({len(prov_calls)})</div>'
+            )
+            for pc in prov_calls:
+                p_lbl = html.escape(f"#{pc.get('index')} {pc.get('provider', '')} ({pc.get('model', '')})")
+                p_dur = html.escape(str(pc.get("duration_text") or "0ms"))
+                p_out = html.escape(str(pc.get("outcome") or ""))
+                p_tok = int(pc.get("estimated_prompt_tokens") or 0)
+                tool_lines.append(
+                    f'<div style="margin:2px 0; font-family:Consolas,monospace; color:{muted_col};">'
+                    f'◈ <span style="color:{text_col};">{p_lbl}</span> · ~{p_tok} tok · {p_dur} · {p_out}</div>'
+                )
+
+        self.tools_view.setHtml("".join(tool_lines))
 
     def add_event(self, kind: str, text: str) -> None:
         if kind == "diff":
@@ -224,7 +557,6 @@ class OrbitActivityDrawer(QFrame):
             "time": "◷  [Timing]  ",
         }.get(kind, "·  ")
         plain = text.replace("`", "").strip()
-        # Strip leading duplicate glyph if caller already prefixed one (e.g. "› main.py")
         plain_clean = re.sub(r"^[◆›⌕◈•▦▶⚡▪✓△✕◷·]\s+", "", plain)
         if kind == "step":
             if m := re.search(r"Step\s+(\d+)/(\d+)", plain_clean):
@@ -239,6 +571,10 @@ class OrbitActivityDrawer(QFrame):
 
         if kind != "time":
             self.status_label.setText(plain_clean[:120])
+
+        # When structured telemetry is actively rendering the Steps tab, avoid duplicating raw lines
+        if self._has_structured_telemetry:
+            return
 
         theme = self._theme
         color = (
@@ -257,11 +593,16 @@ class OrbitActivityDrawer(QFrame):
         )
 
     def finish_run(self, label: str = "DONE", summary: str = "") -> None:
+        self._run_active = False
+        self._elapsed_timer.stop()
         self.phase_pill.setText(label)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
         if summary:
             self.status_label.setText(summary[:120])
+        if self.pdf_report_btn.isVisible() and self._run_id:
+            self.pdf_report_btn.setEnabled(True)
+            self.pdf_report_btn.setText("Download report.pdf")
 
     def _add_diff_payload(self, raw_json: str) -> None:
         try:

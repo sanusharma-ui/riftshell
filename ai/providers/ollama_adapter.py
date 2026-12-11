@@ -320,7 +320,12 @@ def call_ollama(
             if messages
             else estimated_tokens(prompt)
         )
-        needed = input_tokens + min(max_output_tokens, 4096) + think_headroom + 512
+        tool_tokens = (
+            estimated_tokens(json.dumps([spec.to_openai_tool() for spec in tools], ensure_ascii=False))
+            if (tools and not conversation)
+            else 0
+        )
+        needed = input_tokens + tool_tokens + min(max_output_tokens, 4096) + think_headroom + 512
         if needed > 4096:
             return _bucket_num_ctx(needed)
         return None
@@ -526,25 +531,26 @@ def call_ollama(
     if response_payload.get("error"):
         raise RuntimeError(str(response_payload["error"]))
 
-    # Extract native tool_calls if returned by `/api/chat`-style or tool-aware proxies
-    msg_obj = response_payload.get("message")
-    calls = _extract_ollama_tool_calls(
-        msg_obj.get("tool_calls") if isinstance(msg_obj, dict) else response_payload.get("tool_calls")
-    )
-    text = str(
-        msg_obj.get("content", "") if isinstance(msg_obj, dict) and "response" not in response_payload
-        else response_payload.get("response", "")
-    )
+    text, calls = _read_reply(response_payload)
 
     if not text.strip() and not calls and not conversation:
         response_payload = _run_generate(use_format_json=False, include_num_ctx=True, include_think=True)
         if response_payload.get("error"):
             raise RuntimeError(str(response_payload["error"]))
-        text = str(response_payload.get("response", ""))
+        text, calls = _read_reply(response_payload)
 
     if response_payload.get("done_reason") == "length" and not calls:
         raise OutputBudgetError(output_budget_message, partial_text=text)
     return _finalize(text, calls, "Ollama returned an empty response.")
+
+
+def _read_reply(payload: dict[str, Any]) -> tuple[str, tuple[ToolCall, ...]]:
+    msg = payload.get("message")
+    msg = msg if isinstance(msg, dict) else {}
+    raw_calls = payload.get("tool_calls") or msg.get("tool_calls")
+    raw_text = payload.get("response") if "response" in payload else msg.get("content")
+    text = str(raw_text or "")
+    return text, _extract_ollama_tool_calls(raw_calls)
 
 
 def _extract_ollama_tool_calls(raw_calls: Any) -> tuple[ToolCall, ...]:

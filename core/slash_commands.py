@@ -182,6 +182,13 @@ SLASH_SPECS: tuple[SlashCommandSpec, ...] = (
         category="Diagnostics & Telemetry",
     ),
     SlashCommandSpec(
+        name="monitor",
+        aliases=("controlpanel", "telemetry"),
+        summary="Open the temporary web diagnostic control panel and in-memory report.pdf link.",
+        usage="/monitor [url | pdf]",
+        category="Diagnostics & Telemetry",
+    ),
+    SlashCommandSpec(
         name="update",
         aliases=(),
         summary="Check for newer RiftShell releases.",
@@ -283,6 +290,7 @@ class SlashCommandRouter:
             "history": self._handle_history,
             "clear": lambda a, c: SlashOutcome(clear_console=True),
             "version": self._handle_version,
+            "monitor": self._handle_monitor,
             "update": lambda a, c: SlashOutcome(
                 output="Checking for RiftShell updates...",
                 check_updates=True,
@@ -1001,6 +1009,31 @@ class SlashCommandRouter:
                 f"RiftShell Orbit v{__version__}\n"
                 f"Python {sys.version.split()[0]} on {platform.system()} {platform.release()}\n"
                 "Architecture: 3-Lane Agentic Terminal (Native ConPTY PowerShell + /slash Control Plane + @orbit AI)"
+            )
+        )
+
+    def _handle_monitor(self, args: list[str], ctx: SlashContext) -> SlashOutcome:
+        try:
+            import temp_monitor
+        except ImportError:
+            return SlashOutcome(
+                output="Temporary diagnostic monitor (`temp_monitor/`) is not installed.",
+                success=False,
+            )
+        sub = args[0].lower() if args else "open"
+        url = temp_monitor.ensure_web_server(force=True)
+        if not url:
+            return SlashOutcome(output="Could not start temporary web monitor server.", success=False)
+        if sub == "pdf":
+            pdf_url = temp_monitor.open_report_pdf()
+            return SlashOutcome(output=f"Opened in-memory report.pdf download:\n  {pdf_url}")
+        if sub != "url":
+            temp_monitor.open_web_panel()
+        return SlashOutcome(
+            output=(
+                f"Temporary Orbit Diagnostic Control Panel:\n"
+                f"  Web Panel  : {url}\n"
+                f"  report.pdf : {url}/api/report.pdf  (in-memory download, zero files saved on disk)"
             )
         )
 

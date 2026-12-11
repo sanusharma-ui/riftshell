@@ -63,6 +63,16 @@ _extract_json = extract_json_envelope
 _memory_content = compact_memory_content
 
 
+def _temp_monitor():
+    """Optional temporary diagnostic monitor hook (safe to delete `temp_monitor/` anytime)."""
+    try:
+        import temp_monitor
+
+        return temp_monitor
+    except ImportError:
+        return None
+
+
 @dataclass
 class AgentPlanner(LocalFallbackMixin):
     config: AIConfig
@@ -255,8 +265,30 @@ class AgentPlanner(LocalFallbackMixin):
             )
         )
         workspace_action = self._is_workspace_change_request(user_text)
+        mon = _temp_monitor()
+        if mon is not None:
+            try:
+                active_ws = self.effective_workspace_root(self._task_origin_dir)
+                mon.ensure_active_run(
+                    user_text,
+                    source="orbit",
+                    cwd=str(self._task_origin_dir),
+                    workspace_root=str(active_ws),
+                    orbit_mode=getattr(self.mode, "name", ""),
+                    provider_order=list(self._provider_order),
+                    configured_providers=self._configured_providers_list(),
+                )
+            except Exception:
+                pass
 
         if getattr(self, "knowledge_brain", None) and self.knowledge_brain.is_command_count_query(user_text):
+            if mon is not None:
+                mon.record_routing(
+                    selected_path="knowledge_brain",
+                    reason="Answered command count query directly from local CommandKnowledgeBrain",
+                    workspace_action=workspace_action,
+                    explicit_command=explicit_command,
+                )
             return self._remember_action(
                 user_text,
                 AgentAction("respond", self.knowledge_brain.get_command_count_summary(brief=True)),
@@ -271,22 +303,42 @@ class AgentPlanner(LocalFallbackMixin):
 
                     if ACTION_OFFER in guidance:
                         self._pending_request = user_text
+                    if mon is not None:
+                        mon.record_routing(
+                            selected_path="knowledge_brain",
+                            reason="Answered feasibility/guidance query via local CommandKnowledgeBrain",
+                            workspace_action=workspace_action,
+                            explicit_command=explicit_command,
+                        )
                     return self._remember_action(user_text, AgentAction("respond", guidance))
 
         route = QueryIntent()
+        route_ms = 0.0
         if not explicit_command and not self._execute_mode and self._model_routing_enabled():
             started = perf_counter()
             route = classify_query(user_text)
+            route_ms = (perf_counter() - started) * 1000.0
             self.provider_runtime.record(
                 "query_route",
                 kind=route.kind,
                 score=route.score,
                 margin=route.margin,
-                elapsed_seconds=perf_counter() - started,
+                elapsed_seconds=route_ms / 1000.0,
             )
         conversation_attempted = bool(self._execute_mode) or workspace_action
         if route.kind == "conversation" and not workspace_action:
             conversation_attempted = True
+            if mon is not None:
+                mon.record_routing(
+                    query_kind=route.kind,
+                    score=route.score,
+                    margin=route.margin,
+                    workspace_action=workspace_action,
+                    explicit_command=explicit_command,
+                    selected_path="conversation",
+                    reason="Classified as conversational query; answering directly without workspace tools",
+                    duration_ms=route_ms,
+                )
             answer = self._answer_conversation(user_text)
             if answer is not None:
                 return self._remember_action(user_text, answer)
@@ -304,6 +356,18 @@ class AgentPlanner(LocalFallbackMixin):
             )
             and valid_candidate(candidate, self.command_names)
         ):
+            if mon is not None:
+                mon.record_routing(
+                    query_kind=route.kind,
+                    score=route.score,
+                    margin=route.margin,
+                    workspace_action=workspace_action,
+                    explicit_command=explicit_command,
+                    selected_path="local_intent",
+                    reason=f"Matched local {candidate.source} intent ({candidate.intent}) -> `{candidate.command}`",
+                    candidates=[{"intent": candidate.intent, "command": candidate.command, "source": candidate.source}],
+                    duration_ms=route_ms,
+                )
             action = AgentAction("shell", command=candidate.command, message=candidate.message)
             return self._remember_action(user_text, self._validate_action(action))
 
@@ -314,6 +378,17 @@ class AgentPlanner(LocalFallbackMixin):
             and self._model_routing_enabled()
         ):
             conversation_attempted = True
+            if mon is not None:
+                mon.record_routing(
+                    query_kind=route.kind,
+                    score=route.score,
+                    margin=route.margin,
+                    workspace_action=workspace_action,
+                    explicit_command=explicit_command,
+                    selected_path="conversation",
+                    reason="No command candidates extracted; trying conversational response first",
+                    duration_ms=route_ms,
+                )
             answer = self._answer_conversation(user_text)
             if answer is not None:
                 return self._remember_action(user_text, answer)
@@ -333,9 +408,31 @@ class AgentPlanner(LocalFallbackMixin):
         if direct.action == "inspect" and workspace_action and self._model_routing_enabled():
             direct = AgentAction(action="respond")
         if direct.action == "inspect":
+            if mon is not None:
+                mon.record_routing(
+                    query_kind=route.kind,
+                    score=route.score,
+                    margin=route.margin,
+                    workspace_action=workspace_action,
+                    explicit_command=explicit_command,
+                    selected_path="workspace_inspect",
+                    reason=f"Direct workspace inspection triggered for {', '.join(direct.paths or ['.'])}",
+                    duration_ms=route_ms,
+                )
             action = self._complete_inspection(user_text, direct)
             return self._remember_action(user_text, self._validate_action(action))
         if direct.action != "respond" or direct.message or not self._model_routing_enabled():
+            if mon is not None:
+                mon.record_routing(
+                    query_kind=route.kind,
+                    score=route.score,
+                    margin=route.margin,
+                    workspace_action=workspace_action,
+                    explicit_command=explicit_command,
+                    selected_path="direct_fallback",
+                    reason=f"Resolved directly with action={direct.action}",
+                    duration_ms=route_ms,
+                )
             return self._remember_action(user_text, self._validate_action(direct))
 
         prompt = self._build_prompt(user_text)
@@ -358,10 +455,28 @@ class AgentPlanner(LocalFallbackMixin):
                 + "\nThese are suggestions only, not authorization. Decide from the full user request "
                 "whether execution, explanation, or clarification is appropriate."
             )
+        if mon is not None:
+            mon.record_routing(
+                query_kind=route.kind,
+                score=route.score,
+                margin=route.margin,
+                workspace_action=workspace_action,
+                explicit_command=explicit_command,
+                selected_path="native_tool_loop",
+                reason=(
+                    "Workspace change request routed to native tool-calling loop"
+                    if workspace_action
+                    else "Routed to native tool-calling planner"
+                ),
+                candidates=suggestions,
+                duration_ms=route_ms,
+            )
         action, errors, provider = self._request_model_action(prompt, tools=self._tool_specs())
 
         if action is None:
             details = " | ".join(errors) or "No configured provider is available."
+            if mon is not None:
+                mon.mark_failed(details)
             return self._remember_action(
                 user_text,
                 AgentAction(
@@ -384,6 +499,8 @@ class AgentPlanner(LocalFallbackMixin):
         )
         if action is None:
             details = " | ".join(errors) or "No configured provider is available."
+            if mon := _temp_monitor():
+                mon.mark_failed(details)
             return AgentAction(
                 "respond",
                 self._failure_message(errors, f"AI providers are temporarily unavailable.\n{details}"),
@@ -522,21 +639,51 @@ class AgentPlanner(LocalFallbackMixin):
         failures: dict[str, str] = {}
         token_limit = max_output_tokens or self.mode.output_tokens
         use_custom_mock = "_call_provider" in self.__dict__
+        mon = _temp_monitor()
+        est_prompt_tokens = estimated_tokens(prompt)
 
         for attempt in range(2):
             for provider in providers:
                 if self.cancelled and self.cancelled():
                     return None, ["Task stopped."], None
                 key = self._provider_key(provider)
+                model_name = self._model_name_for_provider(provider)
                 cooldown = runtime.cooldown(key)
                 if cooldown:
                     failures[provider] = cooldown.message(provider)
                     retryable.add(provider)
                     runtime.record("provider_skipped", provider=provider, wait_seconds=cooldown.remaining)
+                    if mon is not None:
+                        mon.record_event(
+                            category="provider",
+                            kind="provider_fallback",
+                            title=f"Skipped {provider.title()} ({model_name}) due to cooldown",
+                            badge=f"wait {cooldown.remaining:.1f}s",
+                            status="warn",
+                            provider=provider,
+                            model=model_name,
+                            details={"reason": cooldown.message(provider), "remaining_seconds": cooldown.remaining},
+                        )
                     continue
                 started = perf_counter()
                 if self.progress:
                     self.progress(f"Waiting for {provider.title()}…")
+                if mon is not None:
+                    mon.record_provider_start(
+                        provider=provider,
+                        model=model_name,
+                        conversation=conversation,
+                        tools_count=0 if conversation else len(tools),
+                        prompt_chars=len(prompt),
+                        estimated_prompt_tokens=est_prompt_tokens,
+                        max_output_tokens=token_limit,
+                        candidates=list(providers),
+                        reason=(
+                            f"Forced provider ({self._selected_provider})"
+                            if self._selected_provider != "auto"
+                            else f"Priority order: {' -> '.join(providers)}"
+                        ),
+                    )
                 try:
                     if use_custom_mock:
                         raw = (
@@ -565,20 +712,40 @@ class AgentPlanner(LocalFallbackMixin):
                         conv_check = conversation_action(turn.text, user_text=user_req)
                         if conv_check is None:
                             raise RuntimeError("The model returned no readable answer.")
+                    elapsed_s = perf_counter() - started
                     runtime.record(
                         "provider",
                         provider=provider,
-                        elapsed_seconds=perf_counter() - started,
+                        elapsed_seconds=elapsed_s,
                         prompt_chars=len(prompt),
-                        estimated_prompt_tokens=estimated_tokens(prompt),
+                        estimated_prompt_tokens=est_prompt_tokens,
                         output_token_limit=token_limit,
                         mode=self.mode.name,
                         tool_calls=len(turn.tool_calls),
                         outcome="tool_call" if turn.has_tool_calls else "success",
                     )
+                    if mon is not None:
+                        mon.record_provider_end(
+                            provider=provider,
+                            model=model_name,
+                            duration_ms=elapsed_s * 1000.0,
+                            outcome="tool_call" if turn.has_tool_calls else "success",
+                            conversation=conversation,
+                            tools_count=0 if conversation else len(tools),
+                            prompt_chars=len(prompt),
+                            estimated_prompt_tokens=est_prompt_tokens,
+                            max_output_tokens=token_limit,
+                            finish_reason=str(getattr(turn, "finish_reason", "") or ""),
+                            tool_calls=[
+                                {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                                for tc in (turn.tool_calls or ())
+                            ],
+                            assistant_text=turn.text or "",
+                        )
                     failures.pop(provider, None)
                     return turn, list(failures.values()), provider
                 except OutputBudgetError as exc:
+                    elapsed_s = perf_counter() - started
                     if conversation:
                         user_req = (
                             prompt.split("\n\nUser request:\n")[-1].strip()
@@ -589,17 +756,46 @@ class AgentPlanner(LocalFallbackMixin):
                         runtime.record(
                             "provider",
                             provider=provider,
-                            elapsed_seconds=perf_counter() - started,
+                            elapsed_seconds=elapsed_s,
                             prompt_chars=len(prompt),
                             output_token_limit=token_limit,
                             mode=self.mode.name,
                             outcome="partial_answer" if reply else "empty_at_limit",
                         )
+                        if mon is not None:
+                            mon.record_provider_end(
+                                provider=provider,
+                                model=model_name,
+                                duration_ms=elapsed_s * 1000.0,
+                                outcome="partial_answer" if reply else "empty_at_limit",
+                                conversation=True,
+                                prompt_chars=len(prompt),
+                                estimated_prompt_tokens=est_prompt_tokens,
+                                max_output_tokens=token_limit,
+                                finish_reason="length",
+                                assistant_text=reply.message if reply else (exc.partial_text or ""),
+                                error="" if reply else str(exc),
+                            )
                         if reply is not None:
                             return ProviderTurnResult(text=reply.message), list(failures.values()), provider
                         failures[provider] = f"{provider.title()}: the model used its response budget without producing a readable answer."
                         continue
 
+                    if mon is not None:
+                        mon.record_provider_end(
+                            provider=provider,
+                            model=model_name,
+                            duration_ms=elapsed_s * 1000.0,
+                            outcome="budget_error",
+                            conversation=False,
+                            tools_count=len(tools),
+                            prompt_chars=len(prompt),
+                            estimated_prompt_tokens=est_prompt_tokens,
+                            max_output_tokens=token_limit,
+                            finish_reason="length",
+                            assistant_text=exc.partial_text or "",
+                            error=str(exc),
+                        )
                     partial = (exc.partial_text or "").strip()
                     if '"action"' in partial and ('"respond"' in partial or "respond" in partial):
                         msg_match = re.search(r'"message"\s*:\s*"(.*)', partial, re.DOTALL)
@@ -628,16 +824,30 @@ class AgentPlanner(LocalFallbackMixin):
                             )
                     return None, [str(exc)], provider
                 except Exception as exc:
+                    elapsed_s = perf_counter() - started
                     cooldown = runtime.record_failure(key, exc)
                     runtime.record(
                         "provider",
                         provider=provider,
-                        elapsed_seconds=perf_counter() - started,
+                        elapsed_seconds=elapsed_s,
                         prompt_chars=len(prompt),
                         outcome="rate_limit" if cooldown else "error",
                         error=str(exc),
                         secrets=(self._openai_key, self._groq_key, self._gemini_key),
                     )
+                    if mon is not None:
+                        mon.record_provider_end(
+                            provider=provider,
+                            model=model_name,
+                            duration_ms=elapsed_s * 1000.0,
+                            outcome="rate_limit" if cooldown else "error",
+                            conversation=conversation,
+                            tools_count=0 if conversation else len(tools),
+                            prompt_chars=len(prompt),
+                            estimated_prompt_tokens=est_prompt_tokens,
+                            max_output_tokens=token_limit,
+                            error=str(exc),
+                        )
                     if cooldown:
                         retryable.add(provider)
                         failures[provider] = cooldown.message(provider)
@@ -656,6 +866,16 @@ class AgentPlanner(LocalFallbackMixin):
             if delay > self._quota_wait_remaining:
                 break
             self._quota_wait_remaining -= delay
+            if mon is not None:
+                mon.record_event(
+                    category="provider",
+                    kind="provider_fallback",
+                    title=f"Waiting {delay:.1f}s for provider rate-limit reset",
+                    badge=", ".join(p for p, _ in eligible),
+                    status="warn",
+                    duration_ms=delay * 1000.0,
+                    details={"eligible_providers": [p for p, _ in eligible], "delay_seconds": delay},
+                )
             if not runtime.wait(delay, self.cancelled, self.progress):
                 return None, ["Task stopped."], None
             runtime.record("quota_wait", elapsed_seconds=delay)
@@ -705,6 +925,29 @@ class AgentPlanner(LocalFallbackMixin):
             )
             return conversation_action(turn.text, user_text=user_req), errors, provider
         return AgentAction.from_payload(extract_json_envelope(turn.text, self.command_names)), errors, provider
+
+    def _configured_providers_list(self) -> list[str]:
+        configured: list[str] = []
+        if self._openai_key:
+            configured.append(f"openai:{self._openai_model}")
+        if self._groq_key:
+            configured.append(f"groq:{self._groq_model}")
+        if self._gemini_key:
+            configured.append(f"gemini:{normalize_gemini_model(getattr(self.config, 'gemini_model', self._gemini_model))}")
+        if self._ollama_model:
+            configured.append(f"ollama:{self._ollama_model}")
+        return configured
+
+    def _model_name_for_provider(self, provider: str) -> str:
+        if provider == "openai":
+            return self._openai_model
+        if provider == "groq":
+            return self._groq_model
+        if provider == "gemini":
+            return normalize_gemini_model(getattr(self.config, "gemini_model", self._gemini_model))
+        if provider == "ollama":
+            return self._ollama_model
+        return provider
 
     def _provider_key(self, provider: str):
         openai_model_id = (
@@ -763,6 +1006,21 @@ class AgentPlanner(LocalFallbackMixin):
             for path in inspection.files
         )
         self._truncated_files.update(inspection.truncated_files)
+        if mon := _temp_monitor():
+            mon.record_event(
+                category="tool",
+                kind="tool_result",
+                title=f"Inspected {len(inspection.files)} workspace file(s)",
+                badge=", ".join(inspection.files[:3]) or ", ".join(request.paths or ["."]),
+                status="ok",
+                phase="Inspecting",
+                details={
+                    "files": list(inspection.files),
+                    "truncated_files": list(inspection.truncated_files),
+                    "content_chars": len(inspection.content),
+                    "warnings": list(inspection.warnings),
+                },
+            )
         if hasattr(self, "taint") and inspection.content:
             label = ", ".join(inspection.files[:3]) or "workspace"
             self.taint.observe_workspace_text(label, inspection.content)

@@ -111,6 +111,7 @@ from version import __version__
 
 class MainWindow(QMainWindow):
     telegram_command_received = Signal(str, object)
+    _temp_monitor_signal = Signal(str, object)
 
     def __init__(self):
         super().__init__()
@@ -119,6 +120,16 @@ class MainWindow(QMainWindow):
         self.preferences = self._load_preferences()
         self.telegram_service = TelegramControlService()
         self.telegram_command_received.connect(self._display_telegram_command)
+        self._unsubscribe_temp_monitor = None
+        self._temp_monitor_signal.connect(self._on_temp_monitor_update)
+        try:
+            import temp_monitor
+
+            self._unsubscribe_temp_monitor = temp_monitor.get_monitor().subscribe(
+                lambda ev_type, payload: self._temp_monitor_signal.emit(ev_type, payload)
+            )
+        except Exception:
+            self._unsubscribe_temp_monitor = None
         self.theme = get_theme(self.preferences["theme"])
         self.history = self._load_history() if self.preferences["restore_history"] else []
         self._orbit_execution: tuple[TerminalSession, str] | None = None
@@ -1199,6 +1210,31 @@ class MainWindow(QMainWindow):
     def toggle_orbit(self):
         self.set_right_collapsed(not self._right_collapsed)
 
+    def _on_temp_monitor_update(self, event_type: str, payload: object):
+        """Push live structured Orbit telemetry directly to the main-screen drawer (not OrbitPanel)."""
+        if event_type == "reset":
+            return
+        try:
+            import temp_monitor
+
+            rid = payload.get("run_id") if isinstance(payload, dict) else None
+            snapshot = temp_monitor.get_monitor().get_run_snapshot(rid)
+        except Exception:
+            return
+        if not snapshot:
+            return
+        session = getattr(self.orbit, "task_session", None) or self.current_session()
+        if session is None or self.tabs.indexOf(session) < 0:
+            return
+        drawer = getattr(session, "orbit_drawer", None)
+        if drawer is None:
+            return
+        if hasattr(session, "_settle_to_bottom"):
+            session._settle_to_bottom()
+        if hasattr(session, "console_stack") and hasattr(session, "console") and not session.is_busy:
+            session.console_stack.setCurrentWidget(session.console)
+        drawer.sync_telemetry(snapshot)
+
     def _show_orbit_stream_status(self, text: str):
         if not text:
             return
@@ -1464,6 +1500,12 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(100, self.close)
             return
         self.telegram_service.stop()
+        if callable(self._unsubscribe_temp_monitor):
+            try:
+                self._unsubscribe_temp_monitor()
+            except Exception:
+                pass
+            self._unsubscribe_temp_monitor = None
         self.settings.sync()
         if self._animations_enabled() and self.isVisible():
             event.ignore()

@@ -46,6 +46,16 @@ _ACTIVITY_ICONS = {
 }
 
 
+def _temp_monitor():
+    """Optional temporary diagnostic monitor hook (safe to delete `temp_monitor/` anytime)."""
+    try:
+        import temp_monitor
+
+        return temp_monitor
+    except ImportError:
+        return None
+
+
 class OrbitPanel(QFrame):
     action_requested = Signal(object, bool, object)
     output_ready = Signal(object, str)
@@ -429,6 +439,24 @@ class OrbitPanel(QFrame):
         self.task_session = session
         self.task_cwd = session.shell.ctx.cwd
         self.stop_button.setEnabled(True)
+        mon = _temp_monitor()
+        if mon is not None:
+            try:
+                cfg = getattr(planner, "config", None)
+                raw_ws = getattr(cfg, "workspace_root", None) or session.shell.ctx.cwd
+                ws_root = resolve_active_workspace_root(raw_ws, session.shell.ctx.cwd)
+                mon.start_run(
+                    task_objective,
+                    run_id=getattr(self.task, "run_id", None) or None,
+                    source="orbit",
+                    cwd=str(session.shell.ctx.cwd),
+                    workspace_root=str(ws_root),
+                    orbit_mode=getattr(mode, "name", ""),
+                    provider_order=list(getattr(cfg, "ai_provider_order", ()) or ()),
+                )
+            except Exception:
+                pass
+        self.activity_posted.emit(session, "start", f"Orbit: {task_objective[:110]}")
         self._start_planning(execute=is_execute)
         return True
 
@@ -549,6 +577,25 @@ class OrbitPanel(QFrame):
             self.stream_status.emit(plain[:140])
         if session is not None and kind != "time":
             self.activity_posted.emit(session, kind, f"{icon} {text}")
+            mon = _temp_monitor()
+            if mon is not None:
+                cat_map = {
+                    "phase": "decision", "step": "decision", "plan": "decision",
+                    "read": "tool", "search": "tool", "think": "thinking",
+                    "patch": "file", "write": "file", "error": "error", "warn": "error",
+                }
+                st_map = {"ok": "ok", "write": "ok", "warn": "warn", "error": "error"}
+                try:
+                    mon.record_event(
+                        category=cat_map.get(kind, "decision"),
+                        kind=kind,
+                        title=text.replace("`", "").strip()[:160],
+                        status=st_map.get(kind, "info"),
+                        phase=kind.title(),
+                        details={"source": "project_agent", "raw_text": text},
+                    )
+                except Exception:
+                    pass
         if not self._activity_timer.isActive():
             self._activity_timer.start(100)
 
@@ -612,6 +659,8 @@ class OrbitPanel(QFrame):
         self._end_activity()
         if session := (self.task_session or self.session_provider()):
             self.activity_posted.emit(session, "done_run", "Answer ready")
+        if mon := _temp_monitor():
+            mon.finish_run(status="completed", final_action="respond", final_message=answer)
         if self.task:
             self.task.stop()
         self.stop_button.setEnabled(False)
@@ -629,6 +678,12 @@ class OrbitPanel(QFrame):
                 session,
                 "done_run" if not report.failed_steps else "fail_run",
                 "Roadmap implemented." if not report.failed_steps else "Completed with warnings",
+            )
+        if mon := _temp_monitor():
+            mon.finish_run(
+                status="completed" if not report.failed_steps else "failed",
+                final_action="project_agent",
+                final_message=report.text,
             )
         if self.task:
             self.task.stop(status="completed" if not report.failed_steps else "failed")
@@ -649,6 +704,12 @@ class OrbitPanel(QFrame):
                 session,
                 "fail_run",
                 "Stopped." if error == "Stopped." else f"Stopped: {error[:80]}",
+            )
+        if mon := _temp_monitor():
+            mon.finish_run(
+                status="stopped" if error == "Stopped." else "failed",
+                error="" if error == "Stopped." else error,
+                final_message="Stopped." if error == "Stopped." else error,
             )
         if self.task:
             self.task.stop(status="failed" if error != "Stopped." else "stopped")
@@ -787,9 +848,25 @@ class OrbitPanel(QFrame):
                     f"Run command:  {action.command}",
                     f"Approval required — {decision.reason}",
                 )
+                if mon := _temp_monitor():
+                    mon.mark_awaiting_approval(
+                        action_kind="shell",
+                        detail=action.command,
+                        reason=decision.reason,
+                    )
             else:
                 self._stream("Orbit", f"{step_prefix}{message}\n\nRunning in the active terminal:\n{action.command}")
                 self.status.setText("Executing in the active terminal. Output will appear there shortly.")
+                if mon := _temp_monitor():
+                    mon.record_event(
+                        category="shell",
+                        kind="tool_call",
+                        title="Executing shell command in terminal",
+                        badge=action.command[:90],
+                        status="running",
+                        phase="Executing",
+                        details={"command": action.command},
+                    )
                 self.executing = True
                 self.action_requested.emit(action, False, None)
         elif action.action in {"tool", "browser", "screenshot"}:
@@ -843,6 +920,18 @@ class OrbitPanel(QFrame):
             )
             self._stream("Orbit", final_message)
             self.status.setText("Ready for your next @orbit question or task.")
+            finished_snap = None
+            if mon := _temp_monitor():
+                finished_snap = mon.finish_run(
+                    status="completed",
+                    final_action=action.action,
+                    final_message=final_message,
+                )
+            if session := (self.task_session or self.session_provider()):
+                if finished_snap and finished_snap.get("status") == "failed":
+                    self.activity_posted.emit(session, "fail_run", "Failed")
+                else:
+                    self.activity_posted.emit(session, "done_run", "Completed")
 
     def _preview_finished(self, worker):
         if self._preview_worker is worker:
@@ -860,6 +949,8 @@ class OrbitPanel(QFrame):
             self.stop_button.setEnabled(False)
             self._stream("Orbit", f"{message}\n\nI could not prepare a safe file preview:\n\n{preview.output}")
             self.status.setText("The proposed file change was blocked.")
+            if mon := _temp_monitor():
+                mon.finish_run(status="failed", final_action="code_write", final_message=preview.output, error=preview.output)
             return
         paths = ", ".join(file.path for file in action.files)
         self.pending_action = action
@@ -875,6 +966,12 @@ class OrbitPanel(QFrame):
             f"Apply file changes:  {paths}",
             "Review diff in Orbit panel · Backups created automatically",
         )
+        if mon := _temp_monitor():
+            mon.mark_awaiting_approval(
+                action_kind="code_write",
+                detail=paths,
+                reason="Review proposed diff before applying file changes",
+            )
 
     def _show_failure(self, error: str):
         if self.sender() is not None and getattr(self.sender(), "task", None) is not self.task:
@@ -887,6 +984,10 @@ class OrbitPanel(QFrame):
         self._set_thinking(False)
         self._append("Orbit", f"Planning failed: {error}")
         self.status.setText("Could not reach the configured AI provider.")
+        if mon := _temp_monitor():
+            mon.finish_run(status="failed", error=error, final_message=error)
+        if session := (self.task_session or self.session_provider()):
+            self.activity_posted.emit(session, "fail_run", f"Failed: {error[:80]}")
 
     def _append(self, label: str, text: str):
         self._finish_stream()
@@ -1055,6 +1156,8 @@ class OrbitPanel(QFrame):
         self.dismiss()
         if had_pending:
             self._append("Orbit", "The proposed action was dismissed. Nothing was changed.")
+            if mon := _temp_monitor():
+                mon.finish_run(status="dismissed", final_message="The proposed action was dismissed.")
 
     def dismiss(self):
         if self.task:
@@ -1078,6 +1181,9 @@ class OrbitPanel(QFrame):
                 self.activity_posted.emit(session, "fail_run", "Stopped.")
             self._append("Orbit", "Stopped. Files already saved keep their backups; no further patches will be applied.")
         self.dismiss()
+        if mon := _temp_monitor():
+            if mon.get_monitor().active_run_id():
+                mon.finish_run(status="stopped", final_message="Task stopped by user.")
         if self.executing and self.task_session and self.task_session.is_busy:
             self.task_session.request_cancel()
         self.executing = False
@@ -1116,6 +1222,15 @@ class OrbitPanel(QFrame):
         return False
 
     def show_execution_result(self, command: str, result):
+        if mon := _temp_monitor():
+            mon.record_event(
+                category="shell",
+                kind="tool_result",
+                title=f"Terminal command {'succeeded' if result.success else 'failed'}",
+                badge=command[:90],
+                status="ok" if result.success else "error",
+                details={"command": command, "output": str(result.output or "")[:2000], "success": bool(result.success)},
+            )
         continue_after_result = bool(
             self.task
             and self.task.pending
@@ -1131,20 +1246,36 @@ class OrbitPanel(QFrame):
                 message = f"Completed: {command}\nThe command output is now available in the active terminal."
             self._stream("Orbit", message)
             self.status.setText("Completed. Review the terminal output for the full result.")
+            if mon := _temp_monitor():
+                mon.finish_run(status="completed", final_action="shell", final_command=command, final_message=message)
             if self.task and self.task.planner and getattr(self.task.planner, "memory", None):
                 self.task.planner.memory.add("assistant", message)
             return
         detail = result.output.strip().splitlines()[0] if result.output else "The command did not complete successfully."
         self._stream("Orbit", f"The command did not complete: {command}\n{detail}\n\nSee the terminal for full details.")
         self.status.setText("Command failed. Full diagnostics are in the terminal.")
+        if mon := _temp_monitor():
+            mon.finish_run(status="failed", final_action="shell", final_command=command, final_message=str(result.output or detail), error=detail)
 
     def show_write_result(self, result):
+        if mon := _temp_monitor():
+            mon.record_event(
+                category="file",
+                kind="write",
+                title="Approved file changes applied" if result.success else "File changes failed",
+                status="ok" if result.success else "error",
+                details={"output": str(result.output or "")[:2000], "success": bool(result.success)},
+            )
         self._append("Orbit", result.output)
         if self._observe_result(result):
             return
         if result.success:
             self._stream("Orbit", f"The approved file changes were applied successfully.\n\n{result.output}")
             self.status.setText("File changes applied. Backups are available for overwritten files.")
+            if mon := _temp_monitor():
+                mon.finish_run(status="completed", final_action="code_write", final_message=str(result.output or ""))
             return
         self._stream("Orbit", f"The file changes were not applied.\n\n{result.output}")
         self.status.setText("File update failed or was blocked.")
+        if mon := _temp_monitor():
+            mon.finish_run(status="failed", final_action="code_write", final_message=str(result.output or ""), error=str(result.output or ""))
