@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import json
-import re
 from typing import Any
 
 from ai.modes import estimated_tokens, fit_text

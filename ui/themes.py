@@ -234,7 +234,6 @@ def build_stylesheet(theme: Theme) -> str:
     panel_fill = theme.panel if theme.panel != "transparent" else "rgba(13, 19, 30, 0.40)"
     input_fill = theme.inputBg if theme.inputBg != "transparent" else "rgba(22, 31, 46, 0.30)"
     button_fill = theme.buttonBg if theme.buttonBg != "transparent" else "rgba(30, 41, 59, 0.35)"
-    terminal_fill = theme.terminalBg if theme.terminalBg != "transparent" else "rgba(8, 11, 17, 0.35)"
 
     if is_rift_horizon:
         window_bg_css = (
@@ -252,7 +251,6 @@ def build_stylesheet(theme: Theme) -> str:
             "stop: 0 #7C3AED, stop: 0.5 #8B5CF6, stop: 1 #A855F7)"
         )
         primary_btn_fg = "#FFFFFF"
-        dock_bg_css = "background: transparent;"
     else:
         window_bg_css = f"background-color: {theme.bg};"
         title_bar_bg = "background: transparent; border-bottom: none;"
@@ -260,7 +258,6 @@ def build_stylesheet(theme: Theme) -> str:
         primary_btn_bg = theme.accent
         primary_btn_hover = theme.accent_alt
         primary_btn_fg = "#06090F"
-        dock_bg_css = "background: transparent;"
 
     tab_selected_css = f"""
 QTabBar {{

@@ -408,12 +408,25 @@ class SlashCommandRouter:
             from ai.desktop_settings import load_desktop_config
 
             cfg = load_desktop_config()
-            if getattr(cfg, "openai_api_key", "") and has_openai_sdk:
-                configured_backends.append(f"OpenAI ({getattr(cfg, 'openai_model', 'gpt-4.1')})")
-            if cfg.groq_api_key and has_groq_sdk:
-                configured_backends.append(f"Groq ({cfg.groq_model})")
-            if cfg.gemini_api_key and has_modern_genai:
-                configured_backends.append(f"Gemini ({cfg.gemini_model}, google-genai)")
+            if getattr(cfg, "openai_api_key", ""):
+                openai_model = getattr(cfg, "openai_model", "gpt-4.1")
+                if has_openai_sdk:
+                    configured_backends.append(f"OpenAI ({openai_model})")
+                else:
+                    configured_backends.append(f"OpenAI ({openai_model}) [SDK missing: openai]")
+                    issues.append("OpenAI API key is configured, but the `openai` SDK is not installed (run `pip install openai`).")
+            if cfg.groq_api_key:
+                if has_groq_sdk:
+                    configured_backends.append(f"Groq ({cfg.groq_model})")
+                else:
+                    configured_backends.append(f"Groq ({cfg.groq_model}) [SDK missing: groq]")
+                    issues.append("Groq API key is configured, but the `groq` SDK is not installed (run `pip install groq`).")
+            if cfg.gemini_api_key:
+                if has_modern_genai:
+                    configured_backends.append(f"Gemini ({cfg.gemini_model}, google-genai)")
+                else:
+                    configured_backends.append(f"Gemini ({cfg.gemini_model}) [SDK missing: google-genai]")
+                    issues.append("Gemini API key is configured, but the `google-genai` SDK is not installed (run `pip install google-genai`).")
             if cfg.ollama_model:
                 configured_backends.append(f"Ollama ({cfg.ollama_model} @ {cfg.ollama_base_url})")
             order = " -> ".join(cfg.ai_provider_order) if cfg.ai_provider == "auto" else cfg.ai_provider

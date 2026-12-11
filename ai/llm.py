@@ -254,6 +254,7 @@ class AgentPlanner(LocalFallbackMixin):
                 and lowered_input in {name.lower() for name in self.command_names}
             )
         )
+        workspace_action = self._is_workspace_change_request(user_text)
 
         if getattr(self, "knowledge_brain", None) and self.knowledge_brain.is_command_count_query(user_text):
             return self._remember_action(
@@ -261,7 +262,7 @@ class AgentPlanner(LocalFallbackMixin):
                 AgentAction("respond", self.knowledge_brain.get_command_count_summary(brief=True)),
             )
 
-        if getattr(self, "knowledge_brain", None) and not self._execute_mode:
+        if getattr(self, "knowledge_brain", None) and not self._execute_mode and not workspace_action:
             brain = self.knowledge_brain
             if brain.is_task_feasibility_query(user_text):
                 guidance = brain.formulate_guidance(user_text)
@@ -283,8 +284,8 @@ class AgentPlanner(LocalFallbackMixin):
                 margin=route.margin,
                 elapsed_seconds=perf_counter() - started,
             )
-        conversation_attempted = bool(self._execute_mode)
-        if route.kind == "conversation":
+        conversation_attempted = bool(self._execute_mode) or workspace_action
+        if route.kind == "conversation" and not workspace_action:
             conversation_attempted = True
             answer = self._answer_conversation(user_text)
             if answer is not None:
@@ -308,7 +309,6 @@ class AgentPlanner(LocalFallbackMixin):
 
         if (
             not conversation_attempted
-            and route.kind != "workspace"
             and not extracted.candidates
             and not explicit_command
             and self._model_routing_enabled()
@@ -329,6 +329,8 @@ class AgentPlanner(LocalFallbackMixin):
         if not explicit_command and not explicit_screenshot and direct.action in {"shell", "screenshot"}:
             direct = AgentAction(action="respond") if self._model_routing_enabled() else self._offline_response(user_text)
         if self._model_routing_enabled() and not explicit_command and direct.action != "inspect" and not direct.message:
+            direct = AgentAction(action="respond")
+        if direct.action == "inspect" and workspace_action and self._model_routing_enabled():
             direct = AgentAction(action="respond")
         if direct.action == "inspect":
             action = self._complete_inspection(user_text, direct)
@@ -370,6 +372,8 @@ class AgentPlanner(LocalFallbackMixin):
 
         if action.action == "inspect":
             action = self._complete_inspection(user_text, action, preferred_provider=provider)
+        if workspace_action and action.action == "respond":
+            action = AgentAction("respond", (action.message.rstrip() + "\n\nRequested changes have not been confirmed as applied and verified.").strip())
         return self._remember_action(user_text, self._validate_action(action))
 
     def _answer_conversation(self, user_text: str) -> AgentAction | None:
@@ -883,6 +887,20 @@ class AgentPlanner(LocalFallbackMixin):
                 message="I inspected the file, but the model did not produce a final explanation. Please try again.",
             )
         return action
+
+    @staticmethod
+    def _is_workspace_change_request(text: str) -> bool:
+        """Recognize explicit coding work without treating ordinary advice as consent."""
+        if re.search(r"\b(?:do not|don't|without)\s+(?:edit|modify|change|write)\b", text, re.I):
+            return False
+        if re.match(r"\s*(?:how (?:do|can|would|to)|what|why|explain|suggest|plan|can (?:i|we))\b", text, re.I) or re.search(r"\b(?:kaise|kya\s+.+?\s+(?:sakta|sakte|sakti))\b", text, re.I):
+            return False
+        english_action = re.search(
+            r"\b(?:fix|implement|enhance|improve|redesign|refactor|modify|update|create|build|add|repair)\b"
+            r"[\s\S]*\b(?:homepage|home\s*page|website|page|ui|interface|design|project|repo(?:sitory)?|"
+            r"code|file|app(?:lication)?|tests?|bug|feature|function|component|script|[\w.-]+\.(?:py|js|ts|tsx|jsx|html|css))\b", text, re.I)
+        hindi_action = re.search(r"\b(?:project|website|page|design|code|file|app|bug|test)\b[\s\S]*\b(?:banao|bana|badlo|sudhar(?:o)?|karo|kar\s+do|theek\s+kar(?:o|\s+do)?)\b", text, re.I)
+        return bool(english_action or hindi_action)
 
     @staticmethod
     def _requests_file_write(text: str) -> bool:

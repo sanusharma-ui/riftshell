@@ -68,7 +68,6 @@ class TelegramAIBot:
         if problems:
             raise RuntimeError("Cannot start AI bot: " + "; ".join(problems))
 
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
         from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
         app = Application.builder().token(self.config.telegram_bot_token).build()

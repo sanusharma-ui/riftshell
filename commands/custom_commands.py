@@ -5,7 +5,6 @@ import time
 import ctypes
 import getpass
 import os
-import platform
 import shutil
 import socket
 import string
@@ -17,7 +16,6 @@ import hashlib
 import base64
 import re
 import urllib.request
-import json
 import tempfile
 import zipfile
 import webbrowser
@@ -1956,18 +1954,27 @@ class NoteCommand(BaseCommand):
         if not text:
             return CommandResult(output="Please provide note content.", success=False)
 
-        notes_dir = Path.home() / "Documents" / "RiftShell Notes"
+        now = datetime.now()
+        filename = f"note-{now:%Y%m%d-%H%M%S}.txt"
+        content = f"--- RiftShell Note ---\nDate: {now:%Y-%m-%d %H:%M:%S}\n\n{text}\n"
+        candidate_dirs = (
+            Path.home() / "Documents" / "RiftShell Notes",
+            ctx.cwd / ".riftshell_notes",
+        )
         try:
-            try:
-                notes_dir.mkdir(parents=True, exist_ok=True)
-            except (OSError, PermissionError):
-                notes_dir = ctx.cwd / ".riftshell_notes"
-                notes_dir.mkdir(parents=True, exist_ok=True)
-
-            now = datetime.now()
-            note_file = notes_dir / f"note-{now:%Y%m%d-%H%M%S}.txt"
-            content = f"--- RiftShell Note ---\nDate: {now:%Y-%m-%d %H:%M:%S}\n\n{text}\n"
-            note_file.write_text(content, encoding="utf-8-sig")
+            note_file: Path | None = None
+            last_error: OSError | None = None
+            for notes_dir in candidate_dirs:
+                try:
+                    notes_dir.mkdir(parents=True, exist_ok=True)
+                    candidate = notes_dir / filename
+                    candidate.write_text(content, encoding="utf-8-sig")
+                    note_file = candidate
+                    break
+                except OSError as exc:
+                    last_error = exc
+            if note_file is None:
+                raise last_error or OSError("Unable to write note file.")
 
             subprocess.Popen(["notepad.exe", str(note_file)])
             return CommandResult(output=f"Note saved and opened in Notepad: {note_file}")

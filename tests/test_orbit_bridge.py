@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from ai.orbit_bridge import OrbitBridge
 from ai.risk import classify_risk

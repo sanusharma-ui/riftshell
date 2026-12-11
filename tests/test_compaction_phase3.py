@@ -7,12 +7,11 @@ from types import SimpleNamespace
 
 from ai.code_writer import apply_file_writes, preview_file_writes
 from ai.llm import AgentPlanner
-from ai.modes import OrbitMode, default_modes, estimated_tokens
+from ai.modes import OrbitMode, estimated_tokens
 from ai.providers import ToolCall
 from ai.runtime.compaction import (
     COMPACTION_MARKER,
     compact_messages_to_budget,
-    extract_working_memory,
     format_plan_checklist,
 )
 from ai.runtime.memory import MemoryManager

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -522,3 +521,21 @@ def test_health_command_reports_openai_readiness(tmp_path: Path) -> None:
     assert res.success is True
     assert "OpenAI (gpt-4.1)" in res.output
     assert "sk-secret-never-print" not in res.output
+
+    # Even when the openai SDK is missing, /health still reports OpenAI as configured with a clear warning
+    real_find_spec = __import__("importlib.util").util.find_spec
+
+    def _missing_openai_spec(name: str, *args, **kwargs):
+        if name == "openai":
+            return None
+        return real_find_spec(name, *args, **kwargs)
+
+    with (
+        patch("ai.desktop_settings.load_desktop_config", return_value=fake_cfg),
+        patch("core.slash_commands.importlib.util.find_spec", side_effect=_missing_openai_spec),
+    ):
+        missing_res = SLASH_ROUTER.execute("/health", ctx)
+    assert missing_res.success is True
+    assert "OpenAI (gpt-4.1) [SDK missing: openai]" in missing_res.output
+    assert "NO CREDENTIALS CONFIGURED" not in missing_res.output
+    assert "sk-secret-never-print" not in missing_res.output

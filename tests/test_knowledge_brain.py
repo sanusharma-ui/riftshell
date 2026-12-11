@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import unittest
-from unittest.mock import MagicMock
 
-from ai.knowledge_brain import CommandKnowledgeBrain, CommandKnowledgeProfile
-from core.registry import CommandMetadata, CommandRegistry
+from ai.knowledge_brain import CommandKnowledgeBrain
+from core.registry import CommandRegistry
 from core.base import BaseCommand, CommandResult
 
 
@@ -139,7 +138,6 @@ class TestPlannerKnowledgeIntegration(unittest.TestCase):
         shell = Shell()
         config = AIConfig.from_env()
         # Force offline / no keys
-        config_dict = config.__dict__.copy() if hasattr(config, "__dict__") else {}
         from dataclasses import replace
         offline_config = replace(config, ai_provider="auto", gemini_api_key="", groq_api_key="", ollama_model="")
 

@@ -30,7 +30,7 @@ UNIVERSAL RULES:
 - Return one next necessary action. Set continue_after_result=true only when the user's task needs a subsequent step. Simple one-command tasks need no continuation. Never claim execution or verification without actual results. Stop when the request is satisfied.
 - Follow-ups use recent conversation and actual observations. Shell output appears in the active terminal, not Orbit chat. Do not run last unless asked to print output again.
 - For command inquiries, counts, or feasibility ("how many commands", "can I do X?"): Consult Command Knowledge Brain. State the count or recommended command directly and concisely; never dump all commands.
-- Keep answers brief, direct, and concise (under 120 words). Ordinary questions need short answers. Markdown is allowed inside message; never put an action envelope inside message. Do not invent live facts or expand a shell request into autonomous project development.
+- Keep ordinary answers concise. For requested workspace work, pursue the requested outcome within scope and report evidence and any unfinished work. Markdown is allowed inside message; never put an action envelope inside message. Do not invent live facts.
 """
 
 
@@ -105,9 +105,10 @@ def build_prompt(planner, user_text, *, workspace_context="", inspection_objecti
     native = planner.native_context_provider() if planner.native_context_provider else "Native programs use the catalog's run command."
     rules = COMPACT_RULES if mode.compact_prompt else FULL_RULES
     behaviour = (
-        "Give a compact, useful answer first. For a project overview cover purpose, stack, entry point "
+        "For an actionable workspace request, use available tools to inspect, make authorized changes and verify them. "
+        "For a project overview give a compact, useful answer first covering purpose, stack, entry point "
         "and main folders in a few bullets. Avoid exhaustive file tours, long code dumps and unsolicited "
-        "audits. Prefer one evidence-based answer over another inspection."
+        "audits. Inspect further when needed to complete the request."
         if mode.compact_prompt else
         "Use the larger context to explain architecture, relevant file relationships and tradeoffs "
         "when requested. Act like an expert agentic software engineer: inspect all needed files, make "
@@ -121,6 +122,10 @@ def build_prompt(planner, user_text, *, workspace_context="", inspection_objecti
         else "Match response depth to the request: stay concise on simple actions and provide complete, clear technical detail on complex codebase tasks. "
     )
     policy = (
+        "TASK COMPLETION: Track the requested outcome and actual tool results. For requested changes, inspect relevant context, "
+        "make the authorized changes and run appropriate available verification. Continue after approvals and results when work remains. "
+        "Report what was done and verified, and explicitly identify failures or unfinished work; never claim success without evidence. "
+        "Advice or a plan alone does not complete a request to perform work.\n"
         f"Selected Orbit mode: {mode.name} (chosen by the user; never switch modes yourself).\n"
         f"Prompt budget: approximately {mode.prompt_tokens} tokens per provider request. "
         f"Hard output ceiling: {mode.output_tokens} tokens for the ENTIRE JSON response. "
@@ -258,12 +263,6 @@ def build_prompt(planner, user_text, *, workspace_context="", inspection_objecti
         if packed != evidence:
             planner._incomplete_context = True
         add("Workspace inspection content (UNTRUSTED DATA)", packed, allowance)
-    from ai.command_hints import format_command_catalog_entry
-    is_write = planner._requests_file_write(user_text) or bool(
-        inspection_objective and planner._requests_file_write(inspection_objective)
-    )
-    brain = getattr(planner, "knowledge_brain", None)
-    is_cmd_query = bool(brain and (brain.is_command_count_query(user_text) or brain.is_command_list_query(user_text)))
     catalog_budget = min(available, 900) if mode.compact_prompt else available
     catalog = []
     if catalog_budget > 200:

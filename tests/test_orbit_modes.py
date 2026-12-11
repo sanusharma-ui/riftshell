@@ -176,7 +176,9 @@ class ModeBudgetTests(unittest.TestCase):
             self.assertEqual(action.action, "respond")
             self.assertIn("partial file content", action.message)
             self.assertEqual((root / "main.py").read_text(encoding="utf-8"), content)
-            planner._call_provider.assert_not_called()
+            # Explicit edits enter the planner before inspection; truncated
+            # content must still block a proposed replacement.
+            planner._call_provider.assert_called_once()
 
     def test_inspector_caps_each_file(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as folder:

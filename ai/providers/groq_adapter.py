@@ -96,7 +96,7 @@ def call_groq(
     is_reasoning_model = model in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}
     effective_tokens = max(max_output_tokens, 1536) if (is_reasoning_model and not conversation) else max_output_tokens
     extra_body: dict[str, Any] = {"max_completion_tokens": effective_tokens}
-    if is_reasoning_model:
+    if is_reasoning_model and (conversation or bool(tools)):
         extra_body.update(
             reasoning_effort="low" if (compact_prompt or not conversation) else "medium",
             include_reasoning=False,

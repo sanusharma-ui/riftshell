@@ -55,7 +55,6 @@ def run_loop(planner, calls):
     )[0]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="AR-01: uncertain action request accepts advice without tools")
 def test_homepage_action_cannot_end_as_tool_less_advice(tmp_path, monkeypatch):
     (tmp_path / "index.html").write_text("<h1>Coffee</h1>", encoding="utf-8")
     planner = AgentPlanner(
@@ -67,8 +66,33 @@ def test_homepage_action_cannot_end_as_tool_less_advice(tmp_path, monkeypatch):
     monkeypatch.setattr("ai.llm.classify_query", lambda _: QueryIntent("uncertain"))
     provider = Mock(return_value=ProviderTurnResult(text="Consider modern typography and a responsive grid."))
     planner._call_provider_turn = provider
-    planner.plan("enhance the design of home page")
+    action = planner.plan("enhance the design of home page")
     assert any(call.kwargs.get("tools") for call in provider.call_args_list), "No tool-enabled turn occurred"
+    assert "not been confirmed" in action.message
+
+
+@pytest.mark.parametrize("query", ["How can I improve the design of my website?", "Explain how to fix a bug", "Plan a project", "website kaise banao"])
+def test_advice_requests_are_not_classified_as_workspace_changes(query):
+    assert not AgentPlanner._is_workspace_change_request(query)
+
+
+@pytest.mark.parametrize("query", ["Fix src/app.py", "website ka design theek karo", "project ka bug fix kar do"])
+def test_explicit_workspace_change_recognized(query):
+    assert AgentPlanner._is_workspace_change_request(query)
+
+
+def test_misclassified_change_still_reaches_tools(tmp_path, monkeypatch):
+    planner = AgentPlanner(
+        make_config(workspace_root=tmp_path, ai_provider="groq", groq_api_key="fake"),
+        [], [], current_dir_provider=lambda: tmp_path,
+        intent_extractor=SimpleNamespace(extract=lambda _: Extraction()),
+    )
+    planner.knowledge_brain = None
+    monkeypatch.setattr("ai.llm.classify_query", lambda _: QueryIntent("conversation", .9, .4))
+    provider = Mock(return_value=ProviderTurnResult(text='{"action":"respond","message":"Needs more context."}'))
+    planner._call_provider_turn = provider
+    planner.plan("fix the bug in this project")
+    assert any(call.kwargs.get("tools") for call in provider.call_args_list)
 
 
 def test_all_calls_in_large_read_batch_receive_results(tmp_path):

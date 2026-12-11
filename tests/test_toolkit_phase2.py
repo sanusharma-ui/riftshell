@@ -9,12 +9,9 @@ Covers:
 """
 from __future__ import annotations
 
-import http.server
 import io
 import json
-import socketserver
 import sys
-import threading
 from pathlib import Path
 from types import SimpleNamespace
 

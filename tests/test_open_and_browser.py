@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
+import tempfile
 import unittest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 from commands.custom_commands import OpenCommand, NoteCommand, BrowserCommand
 from core.context import ShellContext
-from ai.actions import AgentAction
 from ai.safety import SafetyPolicy
 from utils.browser import BrowserError
 
@@ -65,7 +64,12 @@ class TestOpenCommand(unittest.TestCase):
 class TestNoteCommand(unittest.TestCase):
     def setUp(self):
         self.cmd = NoteCommand()
-        self.ctx = ShellContext(cwd=Path.cwd())
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self._tmp.name)
+        self.ctx = ShellContext(cwd=self.tmp_dir)
+
+    def tearDown(self):
+        self._tmp.cleanup()
 
     def test_note_requires_text(self):
         res = self.cmd.execute(self.ctx, [])
@@ -74,10 +78,39 @@ class TestNoteCommand(unittest.TestCase):
 
     @patch("commands.custom_commands.subprocess.Popen")
     def test_note_creation(self, mock_popen):
-        res = self.cmd.execute(self.ctx, ["Meeting", "with", "team", "at", "3pm"])
+        fake_home = self.tmp_dir / "home"
+        fake_home.mkdir()
+        with patch("commands.custom_commands.Path.home", return_value=fake_home):
+            res = self.cmd.execute(self.ctx, ["Meeting", "with", "team", "at", "3pm"])
         self.assertTrue(res.success)
         self.assertIn("Note saved and opened in Notepad:", res.output)
         mock_popen.assert_called_once()
+        created = list((fake_home / "Documents" / "RiftShell Notes").glob("note-*.txt"))
+        self.assertEqual(len(created), 1)
+        self.assertIn("Meeting with team at 3pm", created[0].read_text(encoding="utf-8-sig"))
+
+    @patch("commands.custom_commands.subprocess.Popen")
+    def test_note_falls_back_to_cwd_when_documents_write_fails(self, mock_popen):
+        fake_home = self.tmp_dir / "blocked_home"
+        docs_notes = fake_home / "Documents" / "RiftShell Notes"
+        docs_notes.mkdir(parents=True)
+        real_write_text = Path.write_text
+
+        def guarded_write(path_obj: Path, *args, **kwargs):
+            if docs_notes in path_obj.parents:
+                raise PermissionError("Documents folder is read-only")
+            return real_write_text(path_obj, *args, **kwargs)
+
+        with (
+            patch("commands.custom_commands.Path.home", return_value=fake_home),
+            patch.object(Path, "write_text", guarded_write),
+        ):
+            res = self.cmd.execute(self.ctx, ["Fallback", "note"])
+        self.assertTrue(res.success)
+        self.assertIn(".riftshell_notes", res.output)
+        mock_popen.assert_called_once()
+        created = list((self.tmp_dir / ".riftshell_notes").glob("note-*.txt"))
+        self.assertEqual(len(created), 1)
 
 
 class TestBrowserCommand(unittest.TestCase):

@@ -4,7 +4,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from ai.engine.diff_review import review_working_changes
 from ai.engine.repo_index import RepoIndex
 from ai.project_agent import ProjectAgent, Roadmap, RoadmapStep
 from ai.provider_runtime import ProviderRuntime
