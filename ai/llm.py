@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 import urllib.error
 import urllib.request
@@ -245,9 +246,13 @@ class AgentPlanner(LocalFallbackMixin):
         if hasattr(self, "taint"):
             self.taint.reset()
         self._task_origin_dir = self.current_dir_provider() if self.current_dir_provider else self.config.workspace_root
+        lowered_input = user_text.strip().lower()
         explicit_command = (
-            user_text.strip().lower().startswith("/cmd ")
-            or user_text.strip().lower() in {name.lower() for name in self.command_names}
+            lowered_input.startswith("/cmd ")
+            or (
+                lowered_input not in {"hello", "hi", "hey"}
+                and lowered_input in {name.lower() for name in self.command_names}
+            )
         )
 
         if getattr(self, "knowledge_brain", None) and self.knowledge_brain.is_command_count_query(user_text):
@@ -303,6 +308,7 @@ class AgentPlanner(LocalFallbackMixin):
 
         if (
             not conversation_attempted
+            and route.kind != "workspace"
             and not extracted.candidates
             and not explicit_command
             and self._model_routing_enabled()
@@ -1119,6 +1125,27 @@ class AgentPlanner(LocalFallbackMixin):
         )
         if is_valid:
             return action
+
+        if self.native_context_provider and parts:
+            first_cmd = parts[0].pipeline.commands[0].name.strip()
+            first_low = first_cmd.lower()
+            is_ps_cmdlet = bool(re.fullmatch(r"[A-Za-z]+-[A-Za-z][A-Za-z0-9]*", first_cmd))
+            is_shell_builtin = first_low in {
+                "dir", "ls", "cat", "echo", "mkdir", "md", "rmdir", "rd",
+                "del", "rm", "cp", "copy", "mv", "move", "pwd", "cd",
+                "type", "start", "set", "export", "where", "which",
+            }
+            is_script_path = (
+                first_cmd.startswith(("./", ".\\", "/", "~"))
+                or first_low.endswith((".exe", ".cmd", ".bat", ".ps1", ".py", ".sh"))
+            )
+            if first_cmd and (is_ps_cmdlet or is_shell_builtin or is_script_path or shutil.which(first_cmd)):
+                return AgentAction(
+                    action="shell",
+                    command=f"run {command}",
+                    message=action.message,
+                    continue_after_result=action.continue_after_result,
+                )
 
         return AgentAction(
             action="respond",

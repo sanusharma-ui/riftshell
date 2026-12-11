@@ -114,10 +114,14 @@ def call_gemini(
 
     # 2. Offline wheel compatibility path (`google-genai` 1.x `client.models`)
     if has_models:
+        is_thinking_model = resolved_model.lower().startswith(("gemini-2.5", "gemini-3"))
+        effective_max_tokens = max(max_output_tokens, 2048) if is_thinking_model else max_output_tokens
         config_dict: dict[str, Any] = {
-            "max_output_tokens": max_output_tokens,
+            "max_output_tokens": effective_max_tokens,
             "temperature": 0.1,
         }
+        if is_thinking_model and max_output_tokens <= 1024:
+            config_dict["thinking_config"] = {"thinking_budget": 128}
         if tools and not conversation:
             config_dict["tools"] = [
                 {
@@ -154,17 +158,11 @@ def call_gemini(
 
 def _extract_legacy_candidates(response: Any, output_budget_message: str) -> ProviderTurnResult:
     calls: list[ToolCall] = []
+    hit_max_tokens = False
     for candidate in getattr(response, "candidates", ()) or ():
         reason = getattr(candidate, "finish_reason", None)
         if reason == 2 or getattr(reason, "name", "") == "MAX_TOKENS":
-            try:
-                partial = response.text or ""
-            except (ValueError, AttributeError):
-                partial = ""
-            raise OutputBudgetError(
-                output_budget_message,
-                partial_text=partial if isinstance(partial, str) else "",
-            )
+            hit_max_tokens = True
         content = getattr(candidate, "content", None)
         for part in getattr(content, "parts", ()) or ():
             fc = getattr(part, "function_call", None)
@@ -185,6 +183,16 @@ def _extract_legacy_candidates(response: Any, output_budget_message: str) -> Pro
         except Exception:
             text_part = ""
         return ProviderTurnResult(text=text_part, tool_calls=tuple(calls), finish_reason="tool_calls")
+
+    if hit_max_tokens:
+        try:
+            partial = response.text or ""
+        except (ValueError, AttributeError):
+            partial = ""
+        raise OutputBudgetError(
+            output_budget_message,
+            partial_text=partial if isinstance(partial, str) else "",
+        )
 
     text = getattr(response, "text", "") or ""
     if not text.strip():

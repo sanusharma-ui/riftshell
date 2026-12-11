@@ -16,6 +16,58 @@ def create_groq_client(api_key: str, timeout: int) -> Any:
     return groq.Groq(api_key=api_key, timeout=timeout, max_retries=0)
 
 
+def _recover_tool_use_failed(exc: Exception, tools: tuple[ToolSpec, ...]) -> ProviderTurnResult | None:
+    """Recover a valid action/tool call when Groq rejects a malformed tool call (400 tool_use_failed)."""
+    body = getattr(exc, "body", None)
+    failed_gen = ""
+    code = ""
+    if isinstance(body, dict):
+        err = body.get("error") if isinstance(body.get("error"), dict) else body
+        code = str(err.get("code") or "")
+        failed_gen = str(err.get("failed_generation") or "")
+    if code != "tool_use_failed" and "tool_use_failed" not in str(exc):
+        return None
+    if not failed_gen:
+        raw_msg = str(exc)
+        marker = "'failed_generation':"
+        idx = raw_msg.find(marker)
+        if idx != -1:
+            snippet = raw_msg[idx + len(marker) :].strip()
+            start = snippet.find("{")
+            end = snippet.rfind("}")
+            if start != -1 and end > start:
+                failed_gen = snippet[start : end + 1]
+    if not failed_gen:
+        return None
+    try:
+        parsed = json.loads(failed_gen)
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+
+    declared = {spec.name for spec in tools}
+    fn_name = str(parsed.get("name") or "").strip()
+    raw_args = parsed.get("arguments")
+    if isinstance(raw_args, str):
+        try:
+            raw_args = json.loads(raw_args)
+        except Exception:
+            raw_args = None
+
+    if fn_name and fn_name in declared and isinstance(raw_args, dict):
+        return ProviderTurnResult(
+            text="",
+            tool_calls=(ToolCall(id=f"call_{uuid.uuid4().hex[:8]}", name=fn_name, arguments=raw_args),),
+            finish_reason="tool_calls",
+        )
+    if isinstance(raw_args, dict) and "action" in raw_args:
+        return ProviderTurnResult(text=json.dumps(raw_args, ensure_ascii=False), finish_reason="stop")
+    if "action" in parsed:
+        return ProviderTurnResult(text=json.dumps(parsed, ensure_ascii=False), finish_reason="stop")
+    return None
+
+
 def call_groq(
     client: Any,
     *,
@@ -41,10 +93,12 @@ def call_groq(
     completions = client.chat.completions
     raw_api = getattr(completions, "with_raw_response", None)
     create = raw_api.create if raw_api is not None else completions.create
-    extra_body: dict[str, Any] = {"max_completion_tokens": max_output_tokens}
-    if conversation and model in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}:
+    is_reasoning_model = model in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}
+    effective_tokens = max(max_output_tokens, 1536) if (is_reasoning_model and not conversation) else max_output_tokens
+    extra_body: dict[str, Any] = {"max_completion_tokens": effective_tokens}
+    if is_reasoning_model:
         extra_body.update(
-            reasoning_effort="low" if compact_prompt else "medium",
+            reasoning_effort="low" if (compact_prompt or not conversation) else "medium",
             include_reasoning=False,
         )
 
@@ -60,7 +114,14 @@ def call_groq(
     else:
         kwargs["response_format"] = {"type": "text" if conversation else "json_object"}
 
-    response = create(**kwargs)
+    try:
+        response = create(**kwargs)
+    except Exception as exc:
+        if tools and not conversation:
+            recovered = _recover_tool_use_failed(exc, tools)
+            if recovered is not None:
+                return recovered
+        raise
     if raw_api is not None:
         if record_headers is not None:
             record_headers(response.headers)
