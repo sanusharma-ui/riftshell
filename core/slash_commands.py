@@ -416,6 +416,13 @@ class SlashCommandRouter:
             from ai.desktop_settings import load_desktop_config
 
             cfg = load_desktop_config()
+            if getattr(cfg, "nvidia_api_key", ""):
+                model = getattr(cfg, "nvidia_model", "")
+                configured_backends.append(f"NVIDIA ({model or 'model not configured'})")
+                if not model:
+                    issues.append("NVIDIA API key is configured, but NVIDIA_MODEL is missing.")
+                if not has_openai_sdk:
+                    issues.append("NVIDIA requires the `openai` SDK, which is not installed.")
             if getattr(cfg, "openai_api_key", ""):
                 openai_model = getattr(cfg, "openai_model", "gpt-4.1")
                 if has_openai_sdk:

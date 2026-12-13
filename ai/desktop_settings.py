@@ -42,6 +42,7 @@ def resolve_active_workspace_root(
 
 SERVICE = "RiftShell Orbit"
 ACCOUNTS = {
+    "nvidia": "nvidia_api_key",
     "openai": "openai_api_key",
     "groq": "groq_api_key",
     "gemini": "gemini_api_key",
@@ -99,7 +100,7 @@ def load_desktop_config() -> AIConfig:
         return config
 
     provider = settings.value("ai/provider", config.ai_provider, type=str)
-    if provider not in {"auto", "openai", "groq", "gemini", "ollama"}:
+    if provider not in {"auto", "nvidia", "openai", "groq", "gemini", "ollama"}:
         provider = "auto"
     store = credential_store() if provider != "ollama" else None
     telegram_token = config.telegram_bot_token
@@ -120,8 +121,22 @@ def load_desktop_config() -> AIConfig:
         bool(keyring_openai_key) or not os.getenv("AI_PROVIDER_ORDER", "").strip()
     ):
         provider_order = ("openai", *provider_order)
+    nvidia_key = (store.get_password(SERVICE, ACCOUNTS["nvidia"]) or config.nvidia_api_key) if store else ""
+    nvidia_model = settings.value("ai/nvidia_model", config.nvidia_model, type=str).strip()
+    nvidia_url = settings.value("ai/nvidia_base_url", config.nvidia_base_url, type=str).strip().rstrip("/") or config.nvidia_base_url
+    if not nvidia_url.startswith(("http://", "https://")):
+        nvidia_url = f"https://{nvidia_url}"
+    nvidia_thinking = settings.value("ai/nvidia_thinking", config.nvidia_thinking, type=str)
+    if nvidia_thinking not in {"auto", "on", "off", "default"}:
+        nvidia_thinking = config.nvidia_thinking
+    if nvidia_key and nvidia_model and "nvidia" not in provider_order and not os.getenv("AI_PROVIDER_ORDER", "").strip():
+        provider_order = ("nvidia", *provider_order)
     return replace(
         config,
+        nvidia_api_key=nvidia_key,
+        nvidia_model=nvidia_model,
+        nvidia_base_url=nvidia_url,
+        nvidia_thinking=nvidia_thinking,
         telegram_bot_token=telegram_token,
         telegram_allowed_user_ids=allowed_ids or config.telegram_allowed_user_ids,
         telegram_allow_unlisted_users=settings.value(

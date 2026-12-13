@@ -20,6 +20,7 @@ from typing import Any
 
 # Patterns redacted before anything reaches the UI, web dashboard, or PDF report.
 _SECRET_PATTERNS = (
+    re.compile(r"\bnvapi-[A-Za-z0-9_-]{12,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
     re.compile(r"\bgsk_[A-Za-z0-9_-]{12,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),

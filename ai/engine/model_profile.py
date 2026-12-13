@@ -59,6 +59,8 @@ class ModelProfile:
 def _extract_model_name(planner, provider: str) -> str:
     config = getattr(planner, "config", None)
     if config is not None:
+        if provider == "nvidia":
+            return str(getattr(config, "nvidia_model", "") or "")
         if provider == "openai":
             return str(getattr(config, "openai_model", "") or "")
         if provider == "ollama":

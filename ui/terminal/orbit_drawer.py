@@ -408,6 +408,11 @@ class OrbitActivityDrawer(QFrame):
         # 1. Human-readable screenshot-style vertical timeline in Steps tab
         events = snapshot.get("events") or []
         rows_html: list[str] = []
+        live_thinking = str(snapshot.get("live_thinking") or "")
+        if live_thinking:
+            escaped = html.escape(live_thinking[-8000:]).replace("\n", "<br>")
+            rows_html.append(f'<div style="color:{muted_col}; margin:6px 0;">'
+                             f'<b>Thinking</b><br>{escaped}</div>')
         for ev in events:
             st = str(ev.get("status") or "info").lower()
             cat = str(ev.get("category") or "info").lower()
@@ -462,7 +467,7 @@ class OrbitActivityDrawer(QFrame):
             if details.get("thinking_text"):
                 t_snip = html.escape(" ".join(str(details["thinking_text"]).split())[:220])
                 line_html += (
-                    f'<div style="margin:1px 0 3px 22px; color:#c084fc; font-family:Consolas,monospace;">'
+                    f'<div style="margin:1px 0 3px 22px; color:{muted_col}; font-family:Consolas,monospace;">'
                     f'◌ Thinking: {t_snip}</div>'
                 )
             if details.get("decision_summary"):
@@ -557,7 +562,7 @@ class OrbitActivityDrawer(QFrame):
                 tool_lines.append(
                     f'<div style="margin:3px 0; font-family:Consolas,monospace; color:{muted_col};">'
                     f'◈ <span style="color:{text_col};">{p_lbl}</span> · ~{p_tok} tok · {p_dur} · {p_out}'
-                    + (f'<br>&nbsp;&nbsp;<span style="color:#c084fc;">◌ {p_thk}</span>' if p_thk else "")
+                    + (f'<br>&nbsp;&nbsp;<span style="color:{muted_col};">◌ {p_thk}</span>' if p_thk else "")
                     + (f'<br>&nbsp;&nbsp;<span style="color:{info_col};">→ {p_dec}</span>' if p_dec else "")
                     + '</div>'
                 )

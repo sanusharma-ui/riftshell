@@ -11,6 +11,7 @@ from ai.providers.base import (
     normalize_gemini_model,
 )
 from ai.providers.gemini_adapter import call_gemini, create_gemini_client
+from ai.providers.nvidia_adapter import call_nvidia, create_nvidia_client
 from ai.providers.groq_adapter import call_groq, create_groq_client
 from ai.providers.ollama_adapter import call_ollama
 from ai.providers.openai_adapter import DEFAULT_OPENAI_MODEL, call_openai, create_openai_client
@@ -24,6 +25,8 @@ __all__ = [
     "call_gemini",
     "call_groq",
     "call_ollama",
+    "call_nvidia",
+    "create_nvidia_client",
     "call_openai",
     "create_gemini_client",
     "create_groq_client",

@@ -23,6 +23,7 @@ from ai.runtime.compaction import (
     format_plan_checklist,
 )
 from ai.runtime.envelope import extract_json_envelope, extract_json_tool_calls
+from ai.runtime.parallel_reads import PARALLEL_READ_TOOLS, execute_parallel_reads
 from ai.runtime.recovery import RecoveryState, is_verification_command
 from ai.workspace_tools import CORE_TOOL_SPECS, WorkspaceToolExecutor
 
@@ -628,8 +629,33 @@ def resolve_tool_calls_turn(
                         observation=skipped_text,
                     )
 
+        # Pure inspection batches are independent. Mixed batches retain their exact
+        # ordering and all write/command approval barriers. Merge worker state before
+        # recording results or asking the model for its next turn.
+        parallel_results = None
+        keys = [_canonical_call_key(c, staged_version) for c in batch]
+        if (active_provider == "nvidia" and len(batch) > 1
+                and all(c.name in PARALLEL_READ_TOOLS for c in batch)
+                and len(set(keys)) == len(keys)
+                and not any(call_counts.get(k, 0) for k in keys)):
+            if mon is not None:
+                for c in batch:
+                    mon.record_tool_start(call_id=c.id, tool_name=c.name,
+                                          arguments=c.arguments, round_num=rounds_used)
+            parallel_results = execute_parallel_reads(executor, batch)
+
         for idx, call in enumerate(batch):
             if _cancelled():
+                if parallel_results is not None and mon is not None:
+                    # These reads already finished; close their telemetry truthfully
+                    # even though cancellation prevents another model turn.
+                    for remaining_call, (result, elapsed) in zip(batch[idx:], parallel_results[idx:]):
+                        mon.record_tool_end(
+                            call_id=remaining_call.id, tool_name=remaining_call.name,
+                            status="error" if result.recoverable_error else "ok",
+                            duration_ms=elapsed, observation=result.observation,
+                            error=result.observation if result.recoverable_error else "",
+                        )
                 return _incomplete()
             call_name_low = str(call.name).strip().lower()
             # Verification and commands must see applied files, never the stale disk tree.
@@ -675,7 +701,7 @@ def resolve_tool_calls_turn(
                     break
                 continue
 
-            if mon is not None:
+            if mon is not None and parallel_results is None:
                 mon.record_tool_start(
                     call_id=call.id,
                     tool_name=call.name,
@@ -684,7 +710,7 @@ def resolve_tool_calls_turn(
                 )
             tool_started = perf_counter()
             try:
-                outcome = executor.execute_call(call)
+                outcome = parallel_results[idx][0] if parallel_results is not None else executor.execute_call(call)
             except Exception as exc:
                 tool_ms = (perf_counter() - tool_started) * 1000.0
                 if mon is not None:
@@ -700,7 +726,7 @@ def resolve_tool_calls_turn(
                     "Its execution outcome may be unknown. Check the current state before retrying; "
                     "remaining calls were not executed and staged changes were not proposed."
                 )
-            tool_ms = (perf_counter() - tool_started) * 1000.0
+            tool_ms = parallel_results[idx][1] if parallel_results is not None else (perf_counter() - tool_started) * 1000.0
             if outcome.proposed_action is not None:
                 prop = outcome.proposed_action
                 if prop.action == "code_write" and prop.files:
@@ -773,7 +799,12 @@ def resolve_tool_calls_turn(
                     obs_text += ("\n[Anti-loop hint] This tool failed repeatedly. Inspect the current state, "
                                  "correct the arguments or underlying problem, and do not blindly retry.")
             else:
-                recovery.succeed(_recovery_key(call))
+                if parallel_results is not None:
+                    # An independent successful read does not repair a different
+                    # failed read in this same concurrent batch.
+                    recovery.unresolved.pop(_recovery_key(call), None)
+                else:
+                    recovery.succeed(_recovery_key(call))
                 if call_name_low == "run_shell" and is_verification_command(str(args.get("command", ""))):
                     verification_pending.clear()
                 if call_name_low == "run_diagnostic" and args.get("check") in {"tests", "lint"}:
@@ -794,7 +825,7 @@ def resolve_tool_calls_turn(
                 )
             round_tool_msgs.append({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": obs_text})
             round_obs.append({"tool_call_id": call.id, "tool": call.name, "result": obs_text})
-            if outcome.recoverable_error:
+            if outcome.recoverable_error and parallel_results is None:
                 # Later effects may depend on this result. Let the model replan explicitly.
                 _skip_after_failure(batch[idx + 1:], executed_calls, round_tool_msgs, round_obs)
                 break

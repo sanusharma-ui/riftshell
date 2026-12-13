@@ -46,6 +46,7 @@ class PreferencesDialog(QDialog):
         self.provider = QComboBox()
         for label, value in (
             ("Auto (configured order)", "auto"),
+            ("NVIDIA NIM", "nvidia"),
             ("OpenAI", "openai"),
             ("Groq", "groq"),
             ("Gemini", "gemini"),
@@ -59,6 +60,18 @@ class PreferencesDialog(QDialog):
         if not saved_source:
             saved_source = "colab" if "ngrok" in initial_ollama_url.lower() else "local"
 
+        from ai.providers.nvidia_adapter import DEFAULT_NVIDIA_BASE_URL
+        self.nvidia_key = QLineEdit()
+        self.nvidia_key.setEchoMode(QLineEdit.Password)
+        self.nvidia_key.setPlaceholderText("Leave blank to keep saved key")
+        self.nvidia_remove = QCheckBox("Remove saved NVIDIA key")
+        self.nvidia_model = QLineEdit(preferences.get("nvidia_model", ""))
+        self.nvidia_model.setPlaceholderText("Enter model ID from NVIDIA's current catalog")
+        self.nvidia_base_url = QLineEdit(preferences.get("nvidia_base_url", DEFAULT_NVIDIA_BASE_URL))
+        self.nvidia_thinking = QComboBox()
+        for label, value in (("Auto (simple commands off)", "auto"), ("On", "on"), ("Off", "off"), ("Endpoint default", "default")):
+            self.nvidia_thinking.addItem(label, value)
+        self.nvidia_thinking.setCurrentIndex(max(0, self.nvidia_thinking.findData(preferences.get("nvidia_thinking", "auto"))))
         self.openai_key = QLineEdit()
         self.openai_key.setEchoMode(QLineEdit.Password)
         self.openai_key.setPlaceholderText("Leave blank to keep saved key")
@@ -131,6 +144,11 @@ class PreferencesDialog(QDialog):
         form.addRow("Safety policy", self.confirm)
         form.addRow("Session history", self.restore)
         form.addRow("AI provider", self.provider)
+        form.addRow("NVIDIA API key", self.nvidia_key)
+        form.addRow("", self.nvidia_remove)
+        form.addRow("NVIDIA model", self.nvidia_model)
+        form.addRow("NVIDIA base URL", self.nvidia_base_url)
+        form.addRow("NVIDIA thinking", self.nvidia_thinking)
         form.addRow("OpenAI API key", self.openai_key)
         form.addRow("", self.openai_remove)
         form.addRow("OpenAI model", self.openai_model)
@@ -281,6 +299,19 @@ class PreferencesDialog(QDialog):
                 self.ollama_model.setFocus()
                 return
 
+        from ai.providers.nvidia_adapter import DEFAULT_NVIDIA_BASE_URL
+        nvidia_url = self.nvidia_base_url.text().strip().rstrip("/") or DEFAULT_NVIDIA_BASE_URL
+        if not nvidia_url.startswith(("http://", "https://")):
+            nvidia_url = f"https://{nvidia_url}"
+        parsed_nvidia = urlparse(nvidia_url)
+        if parsed_nvidia.scheme not in {"http", "https"} or not parsed_nvidia.hostname or parsed_nvidia.username or parsed_nvidia.password or parsed_nvidia.query or parsed_nvidia.fragment:
+            msg_box.warning(self, "NVIDIA base URL", "Enter an HTTP or HTTPS API base URL without credentials, query, or fragment.")
+            self.nvidia_base_url.setFocus()
+            return
+        if provider == "nvidia" and not self.nvidia_model.text().strip():
+            msg_box.warning(self, "NVIDIA model", "Enter a currently available model ID from your NVIDIA endpoint.")
+            self.nvidia_model.setFocus()
+            return
         openai_base_url = self.openai_base_url.text().strip().rstrip("/")
         if openai_base_url and not (openai_base_url.startswith("http://") or openai_base_url.startswith("https://")):
             openai_base_url = f"https://{openai_base_url}"
@@ -294,6 +325,7 @@ class PreferencesDialog(QDialog):
 
         try:
             for name, field, remove in (
+                ("nvidia", self.nvidia_key, self.nvidia_remove),
                 ("openai", self.openai_key, self.openai_remove),
                 ("groq", self.groq_key, self.groq_remove),
                 ("gemini", self.gemini_key, self.gemini_remove),
@@ -308,11 +340,12 @@ class PreferencesDialog(QDialog):
                 save_telegram_token(telegram_token)
             env_config = AIConfig.from_env()
             env_key = {
+                "nvidia": env_config.nvidia_api_key,
                 "openai": env_config.openai_api_key,
                 "groq": env_config.groq_api_key,
                 "gemini": env_config.gemini_api_key,
             }.get(provider, "")
-            if provider in {"openai", "groq", "gemini"} and not (saved_key_exists(provider) or env_key):
+            if provider in {"nvidia", "openai", "groq", "gemini"} and not (saved_key_exists(provider) or env_key):
                 label = "OpenAI" if provider == "openai" else provider.title()
                 msg_box.warning(self, "API key required", f"Enter a {label} API key.")
                 return
@@ -325,6 +358,9 @@ class PreferencesDialog(QDialog):
             "font_size": self.font_size.value(), "confirm_risky": self.confirm.isChecked(),
             "restore_history": self.restore.isChecked(),
             "ai_provider": provider,
+            "nvidia_model": self.nvidia_model.text().strip(),
+            "nvidia_base_url": nvidia_url,
+            "nvidia_thinking": self.nvidia_thinking.currentData(),
             "openai_model": self.openai_model.text().strip() or "gpt-4.1",
             "openai_base_url": openai_base_url,
             "groq_model": self.groq_model.text().strip(),

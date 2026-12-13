@@ -552,3 +552,47 @@ Created by **Sanu Sharma** — [sanusharma.dev](https://sanusharma.dev)
 **Built for Windows. Designed for developers. Ready to automate.**
 
 </div>
+
+
+### NVIDIA NIM / Nemotron
+
+In **Settings**, select **NVIDIA NIM**, save your API key, and enter the model ID
+available on your endpoint (for example `nvidia/nemotron-3-ultra-550b-a55b`).
+Model IDs are free text: changing/deprecating a model does not require a code update.
+Keys use the existing OS credential store, never QSettings.
+
+For environment/Telegram setup:
+
+```dotenv
+AI_PROVIDER=nvidia
+NVIDIA_API_KEY=your-key
+NVIDIA_MODEL=nvidia/nemotron-3-ultra-550b-a55b
+NVIDIA_BASE_URL=https://integrate.api.nvidia.com/v1
+NVIDIA_TIMEOUT_SECONDS=120
+NVIDIA_THINKING=auto
+```
+
+With `AI_PROVIDER=auto`, include `nvidia` in an explicitly configured
+`AI_PROVIDER_ORDER`. When no order is supplied, a configured NVIDIA key and model
+add it automatically. Custom/self-hosted OpenAI-compatible NIM base URLs are supported.
+
+Thinking settings: `on` / `off` sends `chat_template_kwargs.enable_thinking`;
+`auto` disables it for exact trivial requests (`ls`, `dir`, `pwd`, `git status`)
+and otherwise uses the endpoint default; `default` leaves it entirely to the endpoint.
+Local command routing may answer trivial commands without a model request.
+For endpoint-specific options, `NVIDIA_EXTRA_BODY` accepts a JSON object;
+it cannot override the selected model, messages, tools, streaming or token budget.
+Set thinking to `default` when supplying a different reasoning control in extra body.
+Options vary by endpoint; unsupported options are reported through normal provider errors.
+See [NVIDIA's Nemotron deployment guide](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.md).
+
+Reasoning fields and `<think>` blocks are separated before action parsing and stream
+into the existing live monitor and the terminal's Orbit drawer in muted text.
+Native tool fragments are assembled by index; incomplete, malformed, duplicate-ID,
+or token-truncated batches do not execute. Pure inspection batches run with up to
+four concurrent workers; mixed batches stay ordered, preserving edit review and
+command approval. Existing exact-match `edit_file` and line-numbered `read_file`
+remain available. Request headers, finish reasons, provider errors and per-tool
+outcomes feed the existing monitor. Token usage is recorded when the endpoint supplies it.
+Cancellation is checked between stream chunks; a stalled connection remains bounded
+by the configured transport timeout.

@@ -34,6 +34,8 @@ from ai.providers import (
     call_groq,
     call_ollama,
     call_openai,
+    call_nvidia,
+    create_nvidia_client,
     create_gemini_client,
     create_groq_client,
     create_openai_client,
@@ -170,6 +172,12 @@ class AgentPlanner(LocalFallbackMixin):
             1,
             int(getattr(self.config, "groq_timeout_seconds", os.getenv("GROQ_TIMEOUT_SECONDS", "30")) or 30),
         )
+        self._nvidia_key = str(getattr(self.config, "nvidia_api_key", "") or "").strip()
+        self._nvidia_model = str(getattr(self.config, "nvidia_model", "") or "").strip()
+        self._nvidia_base_url = str(getattr(self.config, "nvidia_base_url", "") or "").strip().rstrip("/")
+        self._nvidia_timeout = max(1, int(getattr(self.config, "nvidia_timeout_seconds", 120) or 120))
+        self._nvidia = None
+        self._nvidia_setup_error = ""
         self._openai_key = str(getattr(self.config, "openai_api_key", "") or "").strip()
         self._openai = None
         self._openai_setup_error = ""
@@ -218,6 +226,11 @@ class AgentPlanner(LocalFallbackMixin):
                 self._groq = create_groq_client(self._groq_key, self._groq_timeout)
             except Exception as exc:
                 self._groq_setup_error = str(exc)
+        if provider == "nvidia" and self._nvidia_key and self._nvidia is None and not self._nvidia_setup_error:
+            try:
+                self._nvidia = create_nvidia_client(self._nvidia_key, self._nvidia_timeout, base_url=self._nvidia_base_url)
+            except Exception as exc:
+                self._nvidia_setup_error = str(exc)
         if provider == "openai" and self._openai_key and self._openai is None and not self._openai_setup_error:
             try:
                 self._openai = create_openai_client(
@@ -905,6 +918,10 @@ class AgentPlanner(LocalFallbackMixin):
                     return None, [str(exc)], provider
                 except Exception as exc:
                     elapsed_s = perf_counter() - started
+                    error_text = str(exc)
+                    for secret in (self._nvidia_key, self._openai_key, self._groq_key, self._gemini_key):
+                        if secret:
+                            error_text = error_text.replace(secret, "[redacted]")
                     cooldown = runtime.record_failure(key, exc)
                     runtime.record(
                         "provider",
@@ -912,8 +929,8 @@ class AgentPlanner(LocalFallbackMixin):
                         elapsed_seconds=elapsed_s,
                         prompt_chars=len(prompt),
                         outcome="rate_limit" if cooldown else "error",
-                        error=str(exc),
-                        secrets=(self._openai_key, self._groq_key, self._gemini_key),
+                        error=error_text,
+                        secrets=(self._nvidia_key, self._openai_key, self._groq_key, self._gemini_key),
                     )
                     if mon is not None:
                         mon.record_provider_end(
@@ -926,13 +943,13 @@ class AgentPlanner(LocalFallbackMixin):
                             prompt_chars=len(prompt),
                             estimated_prompt_tokens=est_prompt_tokens,
                             max_output_tokens=token_limit,
-                            error=str(exc),
+                            error=error_text,
                         )
                     if cooldown:
                         retryable.add(provider)
                         failures[provider] = cooldown.message(provider)
                     else:
-                        failures[provider] = f"{provider.title()}: {exc}"
+                        failures[provider] = f"{provider.title()}: {error_text}"
             if attempt:
                 break
             eligible = []
@@ -1009,6 +1026,8 @@ class AgentPlanner(LocalFallbackMixin):
 
     def _configured_providers_list(self) -> list[str]:
         configured: list[str] = []
+        if self._nvidia_key and self._nvidia_model:
+            configured.append(f"nvidia:{self._nvidia_model}")
         if self._openai_key:
             configured.append(f"openai:{self._openai_model}")
         if self._groq_key:
@@ -1020,6 +1039,8 @@ class AgentPlanner(LocalFallbackMixin):
         return configured
 
     def _model_name_for_provider(self, provider: str) -> str:
+        if provider == "nvidia":
+            return self._nvidia_model
         if provider == "openai":
             return self._openai_model
         if provider == "groq":
@@ -1037,6 +1058,7 @@ class AgentPlanner(LocalFallbackMixin):
             else self._openai_model
         )
         credential, model = {
+            "nvidia": (self._nvidia_key, self._nvidia_base_url + "/" + self._nvidia_model),
             "openai": (self._openai_key, openai_model_id),
             "groq": (self._groq_key, self._groq_model),
             "gemini": (
@@ -1332,11 +1354,11 @@ class AgentPlanner(LocalFallbackMixin):
         return bool(self._provider_sequence())
 
     def _provider_sequence(self) -> list[str]:
-        valid = {"openai", "gemini", "groq", "ollama"}
+        valid = {"nvidia", "openai", "gemini", "groq", "ollama"}
         if self._selected_provider != "auto":
             if self._selected_provider not in valid:
                 raise ValueError(
-                    f"Invalid AI provider '{self._selected_provider}'. Choose auto, openai, gemini, groq, or ollama."
+                    f"Invalid AI provider '{self._selected_provider}'. Choose auto, nvidia, openai, gemini, groq, or ollama."
                 )
             return [self._selected_provider]
 
@@ -1347,6 +1369,7 @@ class AgentPlanner(LocalFallbackMixin):
 
     def _provider_is_configured(self, provider: str) -> bool:
         return {
+            "nvidia": bool(self._nvidia_key and self._nvidia_model),
             "openai": bool(self._openai_key),
             "gemini": bool(self._gemini_key),
             "groq": bool(self._groq_key),
@@ -1367,6 +1390,25 @@ class AgentPlanner(LocalFallbackMixin):
         self._ensure_provider(provider)
         tokens = max_output_tokens or self.mode.output_tokens
         budget_msg = self._output_budget_message()
+        if provider == "nvidia":
+            mon = _temp_monitor()
+            setting = getattr(self.config, "nvidia_thinking", "auto")
+            resolved_think = {"on": True, "off": False, "default": None}.get(setting, think)
+            if setting == "auto" and think is None:
+                # Only exact trivial requests opt out; never guess from a long tool transcript.
+                user_request = prompt.rsplit("\n\nUser request:\n", 1)[-1].strip().lower()
+                resolved_think = False if user_request in {"ls", "pwd", "dir", "git status"} else None
+            return call_nvidia(
+                self._nvidia, api_key=self._nvidia_key, model=self._nvidia_model,
+                prompt=prompt, conversation=conversation, max_output_tokens=tokens,
+                tools=tools, messages=messages, think=resolved_think,
+                extra_body=getattr(self.config, "nvidia_extra_body", {}),
+                cancelled=self.cancelled,
+                on_thinking=(lambda txt: mon.record_provider_thinking(
+                    txt, provider="nvidia", model=self._nvidia_model)) if mon else None,
+                record_headers=lambda hdrs: self.provider_runtime.record_headers(self._provider_key("nvidia"), hdrs),
+                output_budget_message=budget_msg, setup_error=self._nvidia_setup_error,
+            )
         if provider == "openai":
             return call_openai(
                 self._openai,

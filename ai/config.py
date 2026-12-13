@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import os
+import json
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ai.providers.nvidia_adapter import DEFAULT_NVIDIA_BASE_URL
 from ai.modes import OrbitMode, default_modes, modes_from_env
 from ai.providers.base import DEFAULT_GEMINI_MODEL, DEFAULT_OPENAI_MODEL, normalize_gemini_model
 
@@ -60,7 +62,7 @@ def _parse_user_ids(value: str | None) -> set[int]:
     return result
 
 
-VALID_AI_PROVIDERS = ("openai", "groq", "gemini", "ollama")
+VALID_AI_PROVIDERS = ("nvidia", "openai", "groq", "gemini", "ollama")
 
 
 def _parse_provider(value: str | None) -> str:
@@ -109,6 +111,12 @@ class AIConfig:
     command_output_limit: int
     orbit_mode: OrbitMode = field(default_factory=OrbitMode)
     orbit_modes: tuple[OrbitMode, ...] = field(default_factory=default_modes)
+    nvidia_api_key: str = ""
+    nvidia_model: str = ""
+    nvidia_base_url: str = DEFAULT_NVIDIA_BASE_URL
+    nvidia_timeout_seconds: int = 120
+    nvidia_thinking: str = "auto"
+    nvidia_extra_body: dict = field(default_factory=dict)
     openai_api_key: str = ""
     openai_model: str = DEFAULT_OPENAI_MODEL
     openai_base_url: str = ""
@@ -138,10 +146,32 @@ class AIConfig:
         if raw_openai_url and not (raw_openai_url.startswith("http://") or raw_openai_url.startswith("https://")):
             raw_openai_url = f"https://{raw_openai_url}"
 
+        nvidia_key = os.getenv("NVIDIA_API_KEY", "").strip()
+        nvidia_model = os.getenv("NVIDIA_MODEL", "").strip()
+        nvidia_url = (os.getenv("NVIDIA_BASE_URL") or DEFAULT_NVIDIA_BASE_URL).strip().rstrip("/")
+        if not nvidia_url.startswith(("http://", "https://")):
+            nvidia_url = f"https://{nvidia_url}"
+        nvidia_thinking = os.getenv("NVIDIA_THINKING", "auto").strip().lower()
+        if nvidia_thinking not in {"auto", "on", "off", "default"}:
+            raise ValueError("NVIDIA_THINKING must be auto, on, off, or default.")
+        try:
+            nvidia_extra = json.loads(os.getenv("NVIDIA_EXTRA_BODY", "{}") or "{}")
+        except ValueError as exc:
+            raise ValueError("NVIDIA_EXTRA_BODY must be a JSON object.") from exc
+        if not isinstance(nvidia_extra, dict):
+            raise ValueError("NVIDIA_EXTRA_BODY must be a JSON object.")
+        if "chat_template_kwargs" in nvidia_extra and not isinstance(nvidia_extra["chat_template_kwargs"], dict):
+            raise ValueError("NVIDIA_EXTRA_BODY.chat_template_kwargs must be an object.")
+        reserved = {"model", "messages", "tools", "tool_choice", "stream", "max_tokens", "max_completion_tokens", "n"}
+        if reserved.intersection(nvidia_extra):
+            raise ValueError("NVIDIA_EXTRA_BODY cannot override model, messages, tools, stream, or token limits.")
         raw_order = os.getenv("AI_PROVIDER_ORDER")
         provider_order = _parse_provider_order(raw_order)
         if openai_key and not (raw_order or "").strip() and "openai" not in provider_order:
             provider_order = ("openai", *provider_order)
+
+        if nvidia_key and nvidia_model and not (raw_order or "").strip():
+            provider_order = ("nvidia", *provider_order)
 
         return cls(
             orbit_modes=modes,
@@ -157,6 +187,12 @@ class AIConfig:
             groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
             groq_model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip(),
             groq_timeout_seconds=_parse_int(os.getenv("GROQ_TIMEOUT_SECONDS"), 30, minimum=1),
+            nvidia_api_key=nvidia_key,
+            nvidia_model=nvidia_model,
+            nvidia_base_url=nvidia_url,
+            nvidia_timeout_seconds=_parse_int(os.getenv("NVIDIA_TIMEOUT_SECONDS"), 120, minimum=1),
+            nvidia_thinking=nvidia_thinking,
+            nvidia_extra_body=nvidia_extra,
             openai_api_key=openai_key,
             openai_model=openai_model,
             openai_base_url=raw_openai_url,
@@ -176,7 +212,9 @@ class AIConfig:
         problems = []
         if not self.telegram_bot_token:
             problems.append("TELEGRAM_BOT_TOKEN is missing")
-        if self.ai_provider == "openai" and not self.openai_api_key:
+        if self.ai_provider == "nvidia" and (not self.nvidia_api_key or not self.nvidia_model):
+            problems.append("AI_PROVIDER is nvidia but NVIDIA_API_KEY or NVIDIA_MODEL is missing")
+        elif self.ai_provider == "openai" and not self.openai_api_key:
             problems.append("AI_PROVIDER is openai but OPENAI_API_KEY is missing")
         elif self.ai_provider == "gemini" and not self.gemini_api_key:
             problems.append("AI_PROVIDER is gemini but GEMINI_API_KEY is missing")
@@ -186,6 +224,7 @@ class AIConfig:
             problems.append("AI_PROVIDER is ollama but OLLAMA_MODEL is missing")
         elif self.ai_provider == "auto":
             configured = {
+                "nvidia": bool(self.nvidia_api_key and self.nvidia_model),
                 "openai": bool(self.openai_api_key),
                 "gemini": bool(self.gemini_api_key),
                 "groq": bool(self.groq_api_key),
