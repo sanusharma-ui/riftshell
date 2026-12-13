@@ -306,7 +306,7 @@ class AgentPlanner(LocalFallbackMixin):
                 )
             return self._remember_action(
                 user_text,
-                AgentAction("respond", self.knowledge_brain.get_command_count_summary(brief=True)),
+                AgentAction("respond", self.knowledge_brain.get_command_count_summary(brief=True), outcome="completed"),
             )
 
         if getattr(self, "knowledge_brain", None) and not self._execute_mode and not workspace_action:
@@ -325,7 +325,7 @@ class AgentPlanner(LocalFallbackMixin):
                             workspace_action=workspace_action,
                             explicit_command=explicit_command,
                         )
-                    return self._remember_action(user_text, AgentAction("respond", guidance))
+                    return self._remember_action(user_text, AgentAction("respond", guidance, outcome="completed"))
 
         route = QueryIntent()
         route_ms = 0.0
@@ -596,7 +596,8 @@ class AgentPlanner(LocalFallbackMixin):
         if action.action != "respond":
             self._planning_calls = max(0, self._planning_calls - 1)
             return None
-        return AgentAction("respond", action.message)
+        # Preserve the runtime-owned outcome while discarding proposed effects.
+        return AgentAction("respond", action.message, outcome=action.outcome)
 
     def continue_task(self, objective: str, observations: list[dict]) -> AgentAction:
         try:
@@ -870,7 +871,7 @@ class AgentPlanner(LocalFallbackMixin):
                                 error="" if reply else str(exc),
                             )
                         if reply is not None:
-                            return ProviderTurnResult(text=reply.message), list(failures.values()), provider
+                            return ProviderTurnResult(text=reply.message, finish_reason="length"), list(failures.values()), provider
                         failures[provider] = f"{provider.title()}: the model used its response budget without producing a readable answer."
                         continue
 
@@ -901,7 +902,7 @@ class AgentPlanner(LocalFallbackMixin):
                             if clean_msg:
                                 clean_msg += f"\n\n*(Note: Shortened to {self.mode.name} mode limit. Ask a follow-up for more detail.)*"
                                 return (
-                                    ProviderTurnResult(text=json.dumps({"action": "respond", "message": clean_msg})),
+                                    ProviderTurnResult(text=json.dumps({"action": "respond", "message": clean_msg}), finish_reason="length"),
                                     list(failures.values()),
                                     provider,
                                 )
@@ -1021,8 +1022,17 @@ class AgentPlanner(LocalFallbackMixin):
                 if "\n\nUser request:\n" in prompt
                 else ""
             )
-            return replace(conversation_action(turn.text, user_text=user_req), outcome="completed"), errors, provider
-        return AgentAction.from_payload(extract_json_envelope(turn.text, self.command_names)), errors, provider
+            action = conversation_action(turn.text, user_text=user_req)
+            if action is None:
+                return None, errors, provider
+            if action.action == "respond":
+                action = replace(action, outcome="incomplete" if turn.finish_reason == "length" else "completed")
+            return action, errors, provider
+        payload = extract_json_envelope(turn.text, self.command_names)
+        action = AgentAction.from_payload(payload)
+        if action.action == "respond" and str(payload.get("action", "respond")).strip().lower() == "respond" and action.message.strip():
+            action = replace(action, outcome="incomplete" if turn.finish_reason == "length" else "completed")
+        return action, errors, provider
 
     def _configured_providers_list(self) -> list[str]:
         configured: list[str] = []
@@ -1112,7 +1122,7 @@ class AgentPlanner(LocalFallbackMixin):
         if mon := _temp_monitor():
             mon.record_event(
                 category="tool",
-                kind="tool_result",
+                kind="workspace_inspection",
                 title=f"Inspected {len(inspection.files)} workspace file(s)",
                 badge=", ".join(inspection.files[:3]) or ", ".join(request.paths or ["."]),
                 status="ok",

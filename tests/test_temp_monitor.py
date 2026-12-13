@@ -956,3 +956,67 @@ def test_envelope_extracts_all_workspace_tool_names() -> None:
         ]})
     )
     assert [c.name for c in calls] == ["repo_map", "glob_files", "update_plan"]
+
+
+def test_workspace_explanation_finishes_consistently_in_desktop_monitor_and_pdf(tmp_path, monkeypatch):
+    """Reproduce the reported two-turn workspace handoff through the desktop finalizer."""
+    from ai.agent_run import AgentRun
+    from ai.query_intent import QueryIntent
+    from test_query_routing import planner_for_test
+    from ui.orbit.panel import OrbitPanel
+
+    app = QApplication.instance() or QApplication(["monitor-outcome", "-platform", "offscreen"])
+    (tmp_path / "index.html").write_text("<h1>Coffee shop</h1>", encoding="utf-8")
+    planner = planner_for_test(workspace_root=tmp_path)
+    planner.current_dir_provider = lambda: tmp_path
+    turns = iter([
+        ProviderTurnResult(text="[[ORBIT_WORKSPACE]]"),
+        ProviderTurnResult(text="This is a coffee shop website."),
+    ])
+    monkeypatch.setattr(planner, "_call_provider_turn", lambda *args, **kwargs: next(turns))
+    monkeypatch.setattr("ai.llm.classify_query", lambda text: QueryIntent("workspace", .82, .3))
+    monitor = temp_monitor.get_monitor()
+    monitor.reset()
+    action = planner.plan("can you explain me about this project")
+    assert action.outcome == "completed"
+    assert "coffee shop" in action.message
+
+    session = SimpleNamespace(shell=SimpleNamespace(ctx=SimpleNamespace(cwd=tmp_path)), is_busy=False, native=None)
+    panel = OrbitPanel(lambda: session)
+    panel.task = AgentRun("can you explain me about this project", planner=planner)
+    panel.task_session = session
+    panel.task_cwd = tmp_path
+    panel._set_thinking(True)
+    panel._show_plan(action)
+    snap = monitor.get_run_snapshot()
+    assert snap["status"] == "completed"
+    assert not snap["failure_diagnosis"]["failed"]
+    assert "index.html" in snap["files_inspected"]
+    assert "no file edit was requested" in snap["file_edit_report"]["reason"]
+    assert panel.can_accept_input and not panel.stop_button.isEnabled()
+    pdf, _ = monitor.get_report_pdf(snap["run_id"])
+    text = _extract_pdf_text(pdf)
+    assert "COMPLETED" in text and "Execution failed" not in text
+    assert "no file edit was requested" in text
+    drawer = OrbitActivityDrawer()
+    drawer.sync_telemetry(snap)
+    assert drawer.phase_pill.text() == "DONE"
+    assert "Execution failed" not in drawer.activity_view.toPlainText()
+    panel.stream_timer.stop()
+    panel.close()
+    drawer.close()
+    panel.deleteLater()
+    drawer.deleteLater()
+    app.processEvents()
+    monitor.reset()
+
+
+def test_truncated_model_reply_is_not_completed(tmp_path, monkeypatch):
+    from ai.modes import OutputBudgetError
+    from test_query_routing import planner_for_test
+    planner = planner_for_test(workspace_root=tmp_path)
+    monkeypatch.setattr(planner, "_call_provider_turn", lambda *a, **kw: (_ for _ in ()).throw(
+        OutputBudgetError("limit", partial_text="Partial explanation")))
+    action, _, _ = planner._request_model_action("Explain", conversation=True)
+    assert action.outcome == "incomplete"
+    assert "Partial explanation" in action.message

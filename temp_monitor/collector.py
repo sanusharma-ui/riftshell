@@ -479,6 +479,8 @@ class RunRecord:
                 )
             elif selected_path in {"knowledge_brain", "local_intent", "direct_fallback"}:
                 reason = f"Request was handled via '{selected_path}' without entering the file-editing tool loop."
+            elif selected_path == "workspace_inspect" and not workspace_flag and self.status == "completed":
+                reason = "The request was answered using workspace inspection; no file edit was requested."
             elif all_provider_failed:
                 err_tail = self.errors[-1] if self.errors else "provider call failed"
                 reason = f"All AI provider call(s) failed before any edit could be attempted: {err_tail}"
@@ -791,6 +793,11 @@ class TelemetryMonitor:
                 run.active_provider = provider
             if model:
                 run.active_model = model
+            if category == "tool" and kind == "workspace_inspection" and status == "ok":
+                for path in (details or {}).get("files", []):
+                    clean_path = redact_secrets(str(path or "").strip())
+                    if clean_path and clean_path not in run.files_inspected:
+                        run.files_inspected.append(clean_path)
             if status == "error":
                 err_msg = str((details or {}).get("error") or title)
                 if err_msg and err_msg not in run.errors:

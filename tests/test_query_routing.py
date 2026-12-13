@@ -30,7 +30,7 @@ class ConversationRoutingTests(unittest.TestCase):
         planner._call_provider = Mock(return_value='{"action":"respond","message":"A useful explanation."}')
         with patch("ai.llm.classify_query", return_value=QueryIntent("conversation", .8, .3)):
             action = planner.plan("Explain an unfamiliar topic")
-        self.assertEqual(action, AgentAction("respond", "A useful explanation."))
+        self.assertEqual(action, AgentAction("respond", "A useful explanation.", outcome="completed"))
         planner._call_provider.assert_called_once()
 
     def test_unknown_and_misclassified_knowledge_queries_get_small_prompt(self):
