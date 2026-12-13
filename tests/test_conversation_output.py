@@ -49,7 +49,7 @@ class ConversationOutputTests(unittest.TestCase):
         planner = planner_for()
         planner._call_provider = Mock(return_value=ANSWER)
         action = planner.plan(QUESTION)
-        self.assertEqual(action, AgentAction("respond", ANSWER))
+        self.assertEqual(action, AgentAction("respond", ANSWER, outcome="completed"))
         planner._call_provider.assert_called_once()
         self.assertTrue(planner._call_provider.call_args.kwargs["conversation"])
 
@@ -82,7 +82,7 @@ class ConversationOutputTests(unittest.TestCase):
         create = Mock(return_value=groq_response(None))
         planner._groq = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
         planner._gemini = FakeGemini(ANSWER)
-        self.assertEqual(planner.plan(QUESTION), AgentAction("respond", ANSWER))
+        self.assertEqual(planner.plan(QUESTION), AgentAction("respond", ANSWER, outcome="completed"))
         create.assert_called_once()
         self.assertEqual(planner._gemini.calls, 1)
         self.assertEqual(planner.mode.output_tokens, 768)

@@ -591,7 +591,8 @@ def test_main_window_displays_orbit_instructions_on_main_screen():
 
         assert window._right_collapsed is True
         assert not drawer.isHidden()
-        assert drawer.is_expanded
+        assert not drawer.is_expanded
+        assert "Done updating main.py." in drawer.final_answer_view.toPlainText()
         assert "main.py lines 1–80" in drawer_steps
         assert "+new_helper()" in drawer_diffs
         assert "-old_call()" in drawer_diffs
@@ -729,7 +730,6 @@ def test_orbit_activity_drawer_diff_and_toggle():
         drawer.reset_run("Patching app.py")
         app.processEvents()
         assert drawer.isVisible()
-        assert drawer.is_expanded
         assert drawer.activity_tab_btn.isChecked()
 
         drawer.add_event("read", "› `app.py` lines 1–40")
@@ -753,7 +753,7 @@ def test_orbit_activity_drawer_diff_and_toggle():
         drawer.toggle_expanded()
         app.processEvents()
         assert not drawer.is_expanded
-        assert "Expand" in drawer.toggle_btn.text()
+        assert drawer.toggle_btn.text() == "▸"
 
         drawer.select_tab("activity")
         app.processEvents()

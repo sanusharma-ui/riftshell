@@ -579,8 +579,7 @@ def resolve_tool_calls_turn(
         action = _compile_staged_code_write(
             executor, staged_raw_paths, review_messages, continue_after_result=should_continue,
         )
-        if should_continue:
-            _save_state(action, remaining)
+        _save_state(action, remaining)
         return action, all_errors, active_provider
 
     def _incomplete():

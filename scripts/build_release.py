@@ -113,6 +113,8 @@ def build_pyinstaller(python_exe: str, onefile: bool = True) -> Path:
             f"assets/intent-model{sep}assets/intent-model",
             "--add-data",
             f"assets/icon.ico{sep}assets",
+            "--add-data",
+            f"assets/icon.png{sep}assets",
             "main.py",
         ]
         if onefile:

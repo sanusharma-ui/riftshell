@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QTabWidget,
@@ -107,6 +108,33 @@ from ui.widgets import (
 from ui.workspace_explorer import WorkspaceExplorer
 from update_ui import UpdateController
 from version import __version__
+
+
+class _ElidedStatusLabel(QLabel):
+    """Status bar label with left padding and right-ellipsis overflow so text never clips at window edges."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._full_text = ""
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setContentsMargins(12, 0, 8, 0)
+
+    def setText(self, text: str) -> None:
+        self._full_text = str(text or "")
+        self.setToolTip(self._full_text)
+        self._update_elided()
+
+    def text(self) -> str:
+        return self._full_text
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_elided()
+
+    def _update_elided(self) -> None:
+        avail = max(40, self.contentsRect().width())
+        elided = self.fontMetrics().elidedText(self._full_text, Qt.ElideRight, avail)
+        super().setText(elided)
 
 
 class MainWindow(QMainWindow):
@@ -306,7 +334,7 @@ class MainWindow(QMainWindow):
         container_layout.addWidget(root, 1)
         self.setCentralWidget(container)
 
-        self.status_label = QLabel()
+        self.status_label = _ElidedStatusLabel()
         self.statusBar().addWidget(self.status_label, 1)
         self.safety_label = QLabel("⛨  SAFE MODE")
         self.safety_label.setObjectName("statusPill")
@@ -1298,6 +1326,8 @@ class MainWindow(QMainWindow):
                 session._settle_to_bottom()
             if hasattr(session, "console_stack") and hasattr(session, "console") and not session.is_busy:
                 session.console_stack.setCurrentWidget(session.console)
+            if hasattr(session, "orbit_drawer") and session.orbit_drawer is not None:
+                session.orbit_drawer.set_final_answer(text)
             session.append_html(text, session._theme().text, "◈ Orbit")
 
     def _run_orbit_action(self, action, approval_granted: bool = False, expected_snapshots=None):

@@ -700,7 +700,8 @@ class TerminalSession(QWidget):
         toolbar_row.addWidget(self.run_button, 0, Qt.AlignVCenter)
         dock_v.addLayout(toolbar_row)
 
-        # Stack holding the approval bar and floating composer card (centered, max-width 820px)
+        # Stack holding the centered Orbit activity panel, approval bar, and composer (max-width 820px, 8px gap)
+        self.orbit_drawer = OrbitActivityDrawer(self)
         self.approval_bar = OrbitApprovalBar(self)
         self.dock_container = QWidget()
         self.dock_container.setMinimumWidth(0)
@@ -708,7 +709,8 @@ class TerminalSession(QWidget):
         self.dock_container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         dock_container_layout = QVBoxLayout(self.dock_container)
         dock_container_layout.setContentsMargins(0, 0, 0, 0)
-        dock_container_layout.setSpacing(6)
+        dock_container_layout.setSpacing(8)
+        dock_container_layout.addWidget(self.orbit_drawer)
         dock_container_layout.addWidget(self.approval_bar)
         dock_container_layout.addWidget(self.command_dock)
 
@@ -759,7 +761,6 @@ class TerminalSession(QWidget):
         self.header.setVisible(False)
         self.console_stack.setVisible(False)
         self.bottom_dock_holder.setVisible(False)
-        self.orbit_drawer = OrbitActivityDrawer(self)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 10, 14, 10)
@@ -767,7 +768,6 @@ class TerminalSession(QWidget):
         layout.addWidget(self.hero_container, 1)
         layout.addWidget(self.header)
         layout.addWidget(self.console_stack, 1)
-        layout.addWidget(self.orbit_drawer)
         layout.addWidget(self.bottom_dock_holder)
 
         self.input.textChanged.connect(self._on_input_text_changed)

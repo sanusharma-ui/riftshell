@@ -9,7 +9,7 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[('plugins', 'plugins'), ('assets/intent-model', 'assets/intent-model'), ('assets/icon.ico', 'assets')],
+    datas=[('plugins', 'plugins'), ('assets/intent-model', 'assets/intent-model'), ('assets/icon.ico', 'assets'), ('assets/icon.png', 'assets')],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

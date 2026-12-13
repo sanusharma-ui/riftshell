@@ -259,7 +259,7 @@ def test_main_screen_orbit_drawer_renders_structured_telemetry_and_tool_counts()
         drawer.sync_telemetry(snap)
         assert not drawer.isHidden()
         assert drawer.phase_pill.text() == "DONE"
-        assert "Completed" in drawer.status_label.text()
+        assert "Done" in drawer.status_label.text() and "2 tools" in drawer.status_label.text()
         assert "Tools (2)" == drawer.tools_tab_btn.text()
         assert "read_file ×2" in drawer.meta_strip.text()
         assert "Read file" in drawer.activity_view.toPlainText()
