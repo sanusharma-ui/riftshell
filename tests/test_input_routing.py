@@ -93,20 +93,29 @@ class UnifiedSingleInputUITests(unittest.TestCase):
             session = TerminalSession(Shell(), "Test", self._prefs())
         try:
             self.assertTrue(session.orbit_chip.isHidden())
-            self.assertEqual(session.prompt_glyph.text(), ">_")
+            self.assertEqual(session.run_button.text(), "")
+            self.assertFalse(bool(session.run_button.property("hasText")))
 
             session.input.setText("@or")
             tab_event = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_Tab, Qt.NoModifier, "\t")
             session.input.keyPressEvent(tab_event)
             self.assertEqual(session.input.text(), "@orbit ")
             self.assertFalse(session.orbit_chip.isHidden())
-            self.assertEqual(session.prompt_glyph.text(), "◈")
-            self.assertIn("Ask Orbit", session.run_button.text())
+            self.assertTrue(session.seg_ai_btn.isChecked())
+            self.assertTrue(bool(session.run_button.property("hasText")))
+            self.assertIn("Ask Orbit", session.run_button.toolTip())
+
+            # Shift+Enter inserts a newline without submitting and grows textarea height
+            h_single = session.input.height()
+            shift_enter = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_Return, Qt.ShiftModifier, "\n")
+            session.input.keyPressEvent(shift_enter)
+            self.assertIn("\n", session.input.text())
+            self.assertGreater(session.input.height(), h_single)
 
             session.input.setText("files")
             self.assertTrue(session.orbit_chip.isHidden())
-            self.assertEqual(session.prompt_glyph.text(), ">_")
-            self.assertIn("Run", session.run_button.text())
+            self.assertTrue(session.seg_shell_btn.isChecked())
+            self.assertIn("Run", session.run_button.toolTip())
         finally:
             session.deleteLater()
 

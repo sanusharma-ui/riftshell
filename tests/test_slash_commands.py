@@ -258,7 +258,7 @@ class SlashTerminalUITests(unittest.TestCase):
                     self.assertEqual(session.input.text(), "/health")
                     self.assertFalse(session.orbit_chip.isHidden())
                     self.assertEqual(session.orbit_chip.text(), "/ SYSTEM")
-                    self.assertEqual(session.prompt_glyph.text(), "/")
+                    self.assertIn("Run /cmd", session.run_button.toolTip())
 
                     # Executing `/health` writes diagnostic report to terminal console
                     self.assertTrue(session.run_command())

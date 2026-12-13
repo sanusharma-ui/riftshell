@@ -80,7 +80,13 @@ def test_main_window_calm_hero_context_strip_explorer_sync_and_live_progress(tmp
         assert window.left_panel_stack.isHidden()
         assert window.right_panel_stack.isHidden()
         assert window.title_bar.menu_btn is not None
-        assert isinstance(session.ctx_host_pill.text(), str) and "This Computer" in session.ctx_host_pill.text()
+        # Floating composer embeds context chips inside the container (no separate tab strip)
+        assert not hasattr(session, "context_strip")
+        assert session.attach_btn is not None
+        assert "Agent" in session.agent_mode_chip.text()
+        assert session.model_chip is not None
+        assert session.run_button.text() == ""
+        assert session.dock_container.maximumWidth() == 820
 
         # Switching active project updates terminal cwd, explorer header, and persists to recent_projects()
         new_proj = tmp_path / "my_webapp"

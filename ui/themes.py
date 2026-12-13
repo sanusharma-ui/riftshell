@@ -723,13 +723,132 @@ QFrame#commandInputShell {{
 }}
 
 QFrame#commandDock {{
-    background-color: {input_fill};
-    border: 1px solid {theme.panelBorder};
-    border-radius: 10px;
+    background-color: transparent;
+    border: none;
+    border-radius: 16px;
 }}
 
-QFrame#commandDock[orbitActive="true"] {{
+QPushButton#composerIconBtn {{
+    background-color: rgba(255, 255, 255, 0.05);
+    color: #aeb6c6;
+    border: 1px solid transparent;
+    border-radius: 13px;
+    padding: 0px;
+}}
+
+QPushButton#composerIconBtn:hover {{
+    background-color: rgba(255, 255, 255, 0.09);
+    color: {theme.text};
+    border-color: rgba(255, 255, 255, 0.14);
+}}
+
+QPushButton#composerChip {{
+    background-color: rgba(255, 255, 255, 0.05);
+    color: #aeb6c6;
+    border: 1px solid transparent;
+    border-radius: 12px;
+    padding: 3px 9px;
+    font-family: {ui_font};
+    font-size: 12px;
+    font-weight: 500;
+    min-height: 18px;
+}}
+
+QPushButton#composerChip:hover {{
+    background-color: rgba(255, 255, 255, 0.09);
+    color: {theme.text};
+    border-color: rgba(255, 255, 255, 0.14);
+}}
+
+QPushButton#composerChip[active="true"] {{
+    background-color: {theme.accentGlow};
+    color: {theme.text};
+    border-color: {theme.accent};
+}}
+
+QFrame#composerSegToggle {{
+    background-color: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 12px;
+}}
+
+QPushButton#composerSegBtn {{
+    background-color: transparent;
+    color: #aeb6c6;
+    border: none;
+    border-radius: 10px;
+    padding: 2px 8px;
+    font-family: {ui_font};
+    font-size: 11.5px;
+    font-weight: 600;
+    min-height: 18px;
+}}
+
+QPushButton#composerSegBtn:hover {{
+    color: {theme.text};
+}}
+
+QPushButton#composerSegBtn:checked {{
+    background-color: rgba(255, 255, 255, 0.11);
+    color: {theme.text};
+}}
+
+QPushButton#composerHintBtn {{
+    background-color: transparent;
+    color: rgba(174, 182, 198, 0.65);
+    border: none;
+    border-radius: 6px;
+    padding: 2px 6px;
+    font-family: {mono_font};
+    font-size: 11.5px;
+    font-weight: 500;
+}}
+
+QPushButton#composerHintBtn:hover {{
+    color: {theme.text};
+    background-color: rgba(255, 255, 255, 0.05);
+}}
+
+QPushButton#composerSendBtn {{
+    background-color: rgba(255, 255, 255, 0.08);
+    color: #aeb6c6;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 17px;
+    padding: 0px;
+}}
+
+QPushButton#composerSendBtn:hover {{
+    background-color: rgba(255, 255, 255, 0.13);
+    border-color: rgba(255, 255, 255, 0.14);
+}}
+
+QPushButton#composerSendBtn[hasText="true"] {{
+    background-color: {theme.accent};
+    color: #FFFFFF;
     border: 1px solid {theme.accent};
+}}
+
+QPushButton#composerSendBtn[hasText="true"]:hover {{
+    background-color: {theme.accent_alt};
+    border-color: {theme.accent_alt};
+}}
+
+QPushButton#composerSendBtn[running="true"] {{
+    background-color: rgba(255, 255, 255, 0.10);
+    color: {theme.text};
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}}
+
+QPushButton#composerSendBtn[running="true"]:hover {{
+    background-color: {theme.danger};
+    border-color: {theme.danger};
+    color: #FFFFFF;
+}}
+
+QPushButton#composerSendBtn:disabled {{
+    background-color: rgba(255, 255, 255, 0.05);
+    color: rgba(174, 182, 198, 0.45);
+    border-color: rgba(255, 255, 255, 0.04);
 }}
 
 QTextEdit {{
@@ -916,18 +1035,19 @@ QFrame#terminalHeader QPushButton:hover {{
     color: {theme.text};
 }}
 
-QLineEdit#commandInput {{
+QPlainTextEdit#commandInput, QLineEdit#commandInput {{
     background-color: transparent;
-    color: {theme.text};
+    color: {TEXT_PRIMARY};
     border: none;
-    padding: 7px 12px;
+    padding: 4px 2px 6px 2px;
     font-family: {mono_font};
-    font-size: 13.5px;
-    min-height: 22px;
+    font-size: 14px;
+    selection-background-color: {theme.selection};
+    selection-color: {theme.text};
     min-width: 0;
 }}
 
-QLineEdit#commandInput:focus {{
+QPlainTextEdit#commandInput:focus, QLineEdit#commandInput:focus {{
     border: none;
     background-color: transparent;
 }}

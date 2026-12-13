@@ -6,25 +6,53 @@ import re
 from pathlib import Path
 from time import perf_counter
 
-from PySide6.QtCore import QPoint, QSettings, QStringListModel, Qt, QThread, Signal
-from PySide6.QtGui import QFont, QTextOption
+from PySide6.QtCore import (
+    QEasingCurve,
+    QPoint,
+    QPointF,
+    QRectF,
+    QSettings,
+    QSize,
+    QStringListModel,
+    Qt,
+    QThread,
+    QVariantAnimation,
+    Signal,
+)
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QFontMetrics,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+    QPixmap,
+    QTextCursor,
+    QTextOption,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QCompleter,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
+    QSpacerItem,
     QStackedWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
-from ai.desktop_settings import resolve_active_workspace_root
+from ai.desktop_settings import load_mode_preferences, resolve_active_workspace_root
 from ai.provider_runtime import PROVIDER_RUNTIME
 from ai.safety import SafetyPolicy
 from core.base import CommandResult
@@ -66,13 +94,287 @@ def _fast_git_branch(cwd: Path) -> str:
     return ""
 
 
-class CommandInput(QLineEdit):
+def _composer_icon(kind: str, color_hex: str = "#aeb6c6", size: int = 16) -> QIcon:
+    """Render crisp HiDPI vector icons for the floating chat composer."""
+    pix = QPixmap(size * 2, size * 2)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.scale(2.0, 2.0)
+
+    c = QColor(color_hex)
+    pen = QPen(c, 1.55, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    cx = size / 2.0
+    cy = size / 2.0
+
+    if kind == "plus":
+        r = size * 0.28
+        p.drawLine(QPointF(cx, cy - r), QPointF(cx, cy + r))
+        p.drawLine(QPointF(cx - r, cy), QPointF(cx + r, cy))
+    elif kind == "agent":
+        r = size * 0.30
+        path = QPainterPath()
+        path.moveTo(cx, cy - r)
+        path.lineTo(cx + r, cy)
+        path.lineTo(cx, cy + r)
+        path.lineTo(cx - r, cy)
+        path.closeSubpath()
+        p.drawPath(path)
+    elif kind == "folder":
+        s = size / 16.0
+        path = QPainterPath()
+        path.moveTo(2.4 * s, 4.4 * s)
+        path.lineTo(6.4 * s, 4.4 * s)
+        path.lineTo(7.8 * s, 5.8 * s)
+        path.lineTo(13.6 * s, 5.8 * s)
+        path.lineTo(13.6 * s, 12.2 * s)
+        path.lineTo(2.4 * s, 12.2 * s)
+        path.closeSubpath()
+        p.drawPath(path)
+    elif kind == "git_branch":
+        s = size / 16.0
+        p.drawEllipse(QPointF(5.0 * s, 3.8 * s), 1.6 * s, 1.6 * s)
+        p.drawEllipse(QPointF(5.0 * s, 12.2 * s), 1.6 * s, 1.6 * s)
+        p.drawEllipse(QPointF(11.4 * s, 6.2 * s), 1.6 * s, 1.6 * s)
+        p.drawLine(QPointF(5.0 * s, 5.4 * s), QPointF(5.0 * s, 10.6 * s))
+        branch = QPainterPath()
+        branch.moveTo(11.4 * s, 7.8 * s)
+        branch.cubicTo(11.4 * s, 10.2 * s, 5.0 * s, 9.2 * s, 5.0 * s, 10.6 * s)
+        p.drawPath(branch)
+    elif kind == "model":
+        s = size / 16.0
+        p.drawRoundedRect(QRectF(4.2 * s, 4.2 * s, 7.6 * s, 7.6 * s), 1.8 * s, 1.8 * s)
+        p.setBrush(QBrush(c))
+        p.drawEllipse(QPointF(8.0 * s, 8.0 * s), 1.1 * s, 1.1 * s)
+    elif kind == "send_arrow":
+        pen_arrow = QPen(c, 1.9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen_arrow)
+        s = size / 16.0
+        p.drawLine(QPointF(8.0 * s, 12.4 * s), QPointF(8.0 * s, 3.8 * s))
+        path = QPainterPath()
+        path.moveTo(4.2 * s, 7.4 * s)
+        path.lineTo(8.0 * s, 3.6 * s)
+        path.lineTo(11.8 * s, 7.4 * s)
+        p.drawPath(path)
+    elif kind == "stop_square":
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(c))
+        s = size / 16.0
+        p.drawRoundedRect(QRectF(4.4 * s, 4.4 * s, 7.2 * s, 7.2 * s), 1.6 * s, 1.6 * s)
+
+    p.end()
+    return QIcon(pix)
+
+
+def _truncate_text(text: str, max_len: int) -> str:
+    if len(text) <= max_len:
+        return text
+    return text[: max(1, max_len - 1)].rstrip() + "…"
+
+
+def _resolve_active_model(preferences: dict) -> tuple[str, str]:
+    """Return (short_display_name, full_tooltip_label) for the active AI model."""
+    provider = str(preferences.get("ai_provider", "auto") or "auto").strip().lower()
+    mapping = {
+        "nvidia": ("NVIDIA", str(preferences.get("nvidia_model", "") or "").strip()),
+        "openai": ("OpenAI", str(preferences.get("openai_model", "") or "").strip()),
+        "groq": ("Groq", str(preferences.get("groq_model", "") or "").strip()),
+        "ollama": ("Ollama", str(preferences.get("ollama_model", "") or "").strip()),
+        "gemini": ("Gemini", "gemini"),
+    }
+    if provider in mapping:
+        prov_label, raw_model = mapping[provider]
+        if raw_model:
+            short = raw_model.rsplit("/", 1)[-1]
+            return short, f"{prov_label}: {raw_model}"
+        return prov_label, f"{prov_label} (default)"
+    for key in ("nvidia", "openai", "groq", "ollama"):
+        prov_label, raw_model = mapping[key]
+        if raw_model:
+            short = raw_model.rsplit("/", 1)[-1]
+            return short, f"Auto ({prov_label}): {raw_model}"
+    return "Auto", "Auto model selection"
+
+
+class ComposerFrame(QFrame):
+    """Floating rounded composer card with smooth 200ms focus-within border & glow ring."""
+
+    width_changed = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("commandDock")
+        self._focus_progress = 0.0
+        self._accent_color = QColor(90, 140, 255)
+        self._bg_color = QColor("#0c0e13")
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(200)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim_value)
+        if app := QApplication.instance():
+            app.focusChanged.connect(self._on_focus_changed)
+
+    def set_accent_color(self, color_hex: str) -> None:
+        c = QColor(color_hex)
+        if c.isValid():
+            self._accent_color = c
+            self.update()
+
+    def _on_anim_value(self, value) -> None:
+        self._focus_progress = float(value)
+        self.update()
+
+    def _on_focus_changed(self, _old, new) -> None:
+        focused = new is not None and (new is self or self.isAncestorOf(new))
+        target = 1.0 if focused else 0.0
+        if abs(self._focus_progress - target) < 0.001 and self._anim.state() != QVariantAnimation.Running:
+            return
+        self._anim.stop()
+        self._anim.setStartValue(self._focus_progress)
+        self._anim.setEndValue(target)
+        self._anim.start()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.width_changed.emit(self.width())
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+
+        t = self._focus_progress
+        orbit_active = bool(self.property("orbitActive"))
+        eff_t = max(t, 0.55 if orbit_active else 0.0)
+
+        card_rect = QRectF(self.rect()).adjusted(4.5, 4.5, -4.5, -4.5)
+        radius = 16.0
+
+        if eff_t > 0.01:
+            glow_color = QColor(
+                self._accent_color.red(),
+                self._accent_color.green(),
+                self._accent_color.blue(),
+                int(round(22 * eff_t)),
+            )
+            glow_pen = QPen(glow_color, 4.0)
+            p.setPen(glow_pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(card_rect.adjusted(-1.5, -1.5, 1.5, 1.5), radius + 1.5, radius + 1.5)
+
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(self._bg_color))
+        p.drawRoundedRect(card_rect, radius, radius)
+
+        base_r, base_g, base_b, base_a = 255, 255, 255, 20
+        acc_r = self._accent_color.red()
+        acc_g = self._accent_color.green()
+        acc_b = self._accent_color.blue()
+        acc_a = 140
+        border_color = QColor(
+            int(round(base_r + (acc_r - base_r) * eff_t)),
+            int(round(base_g + (acc_g - base_g) * eff_t)),
+            int(round(base_b + (acc_b - base_b) * eff_t)),
+            int(round(base_a + (acc_a - base_a) * eff_t)),
+        )
+        p.setPen(QPen(border_color, 1.0))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(card_rect, radius, radius)
+        p.end()
+
+
+class CommandInput(QPlainTextEdit):
+    """Auto-growing multiline composer textarea with QLineEdit-compatible API."""
+
+    returnPressed = Signal()
+
+    MIN_LINES = 1
+    MAX_LINES = 8
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.history: list[str] = []
         self.history_index = 0
         self.command_names: list[str] = []
         self.slash_names: list[str] = list(slash_completion_names())
+        self._completer: QCompleter | None = None
+
+        self.setFrameShape(QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        self.setTabChangesFocus(False)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.document().setDocumentMargin(2)
+
+        mono = QFont("IBM Plex Mono")
+        mono.setPixelSize(14)
+        mono.setStyleHint(QFont.Monospace)
+        self.setFont(mono)
+        self._apply_placeholder_palette()
+
+        self.document().contentsChanged.connect(self._update_height)
+        self._update_height()
+
+    def _apply_placeholder_palette(self) -> None:
+        pal = self.palette()
+        pal.setColor(QPalette.PlaceholderText, QColor(255, 255, 255, 160))
+        self.setPalette(pal)
+
+    def setFont(self, font: QFont) -> None:
+        super().setFont(font)
+        self._update_height()
+
+    def text(self) -> str:
+        return self.toPlainText()
+
+    def setText(self, text: str) -> None:
+        self.setPlainText(text)
+        self.setCursorPosition(len(text))
+        self._update_height()
+
+    def setCursorPosition(self, pos: int) -> None:
+        cursor = self.textCursor()
+        clamped = max(0, min(pos, len(self.toPlainText())))
+        cursor.setPosition(clamped)
+        self.setTextCursor(cursor)
+
+    def setCompleter(self, completer: QCompleter | None) -> None:
+        if self._completer is not None:
+            try:
+                self._completer.activated.disconnect(self._insert_completion)
+            except Exception:
+                pass
+        self._completer = completer
+        if completer is not None:
+            completer.setWidget(self)
+            completer.setCompletionMode(QCompleter.PopupCompletion)
+            completer.activated.connect(self._insert_completion)
+
+    def completer(self) -> QCompleter | None:
+        return self._completer
+
+    def _insert_completion(self, completion: str) -> None:
+        text = self.text()
+        parts = text.split(maxsplit=1)
+        rest = f" {parts[1]}" if len(parts) > 1 else ""
+        suffix = " " if completion.startswith("@") and not rest else ""
+        self.setText(completion + rest + suffix)
+
+    def _update_height(self) -> None:
+        fm = QFontMetrics(self.font())
+        line_h = max(20, fm.lineSpacing())
+        doc_lines = max(1, int(round(self.document().size().height())))
+        visible_lines = max(self.MIN_LINES, min(self.MAX_LINES, doc_lines))
+        margins = self.contentsMargins()
+        target_h = int(visible_lines * line_h + margins.top() + margins.bottom() + 10)
+        if self.height() != target_h or self.minimumHeight() != target_h:
+            self.setFixedHeight(target_h)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_height()
 
     def set_history(self, history: list[str]):
         self.history = history[:]
@@ -114,19 +416,59 @@ class CommandInput(QLineEdit):
         return True
 
     def keyPressEvent(self, event):
+        if self._completer and self._completer.popup().isVisible():
+            if event.key() in {Qt.Key_Enter, Qt.Key_Return, Qt.Key_Escape, Qt.Key_Tab, Qt.Key_Backtab}:
+                event.ignore()
+                return
+
         if event.key() == Qt.Key_Tab and self._complete_current_command():
+            event.accept()
             return
-        if event.key() == Qt.Key_Up and self.history:
-            self.history_index = max(0, self.history_index - 1)
-            self.setText(self.history[self.history_index])
-            self.setCursorPosition(len(self.text()))
+
+        if event.key() in {Qt.Key_Return, Qt.Key_Enter}:
+            if event.modifiers() & Qt.ShiftModifier:
+                super().keyPressEvent(event)
+                self._update_height()
+                return
+            self.returnPressed.emit()
+            event.accept()
             return
-        if event.key() == Qt.Key_Down and self.history:
-            self.history_index = min(len(self.history), self.history_index + 1)
-            self.setText("" if self.history_index == len(self.history) else self.history[self.history_index])
-            self.setCursorPosition(len(self.text()))
-            return
+
+        no_mods = not (event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier))
+        if event.key() == Qt.Key_Up and no_mods and self.history:
+            if self.textCursor().blockNumber() == 0:
+                self.history_index = max(0, self.history_index - 1)
+                self.setText(self.history[self.history_index])
+                event.accept()
+                return
+        if event.key() == Qt.Key_Down and no_mods and self.history:
+            if self.textCursor().blockNumber() == max(0, self.blockCount() - 1):
+                self.history_index = min(len(self.history), self.history_index + 1)
+                self.setText("" if self.history_index == len(self.history) else self.history[self.history_index])
+                event.accept()
+                return
+
         super().keyPressEvent(event)
+
+        if self._completer is not None:
+            raw = self.text()
+            if "\n" not in raw and raw and " " not in raw and (raw.startswith("@") or raw.startswith("/")):
+                self._completer.setCompletionPrefix(raw)
+                if self._completer.completionCount() > 0:
+                    cr = self.cursorRect()
+                    cr.setWidth(
+                        max(
+                            220,
+                            self._completer.popup().sizeHintForColumn(0)
+                            + self._completer.popup().verticalScrollBar().sizeHint().width()
+                            + 16,
+                        )
+                    )
+                    self._completer.complete(cr)
+                else:
+                    self._completer.popup().hide()
+            else:
+                self._completer.popup().hide()
 
 
 class CommandWorker(QThread):
@@ -217,7 +559,7 @@ class TerminalSession(QWidget):
 
         self.input = CommandInput()
         self.input.setObjectName("commandInput")
-        self.input.setPlaceholderText("Enter command, /help for system tools, or @orbit to ask AI...")
+        self.input.setPlaceholderText("Ask Orbit or run a command... (@orbit, /help)")
         self.input.set_history(shell.ctx.history)
         names = list(ORBIT_ALIASES) + list(slash_completion_names()) + shell.registry.all_names()
         self.input.set_completion_items(names)
@@ -234,114 +576,143 @@ class TerminalSession(QWidget):
         self.orbit_chip.setObjectName("orbitModeChip")
         self.orbit_chip.setVisible(False)
 
-        self.palette_inline_btn = QPushButton("Ctrl+K   ⌄")
-        self.palette_inline_btn.setObjectName("inlinePaletteBtn")
-        self.palette_inline_btn.setToolTip("Open Command Palette (Ctrl+K)")
-        self.palette_inline_btn.setCursor(Qt.PointingHandCursor)
-        self.palette_inline_btn.clicked.connect(self._open_window_palette)
-
         input_shell = QFrame()
         input_shell.setObjectName("commandInputShell")
         input_shell_layout = QHBoxLayout(input_shell)
-        input_shell_layout.setContentsMargins(4, 2, 4, 2)
+        input_shell_layout.setContentsMargins(0, 0, 0, 0)
         input_shell_layout.setSpacing(6)
-        input_shell_layout.addWidget(self.orbit_chip, 0, Qt.AlignVCenter)
+        input_shell_layout.addWidget(self.orbit_chip, 0, Qt.AlignTop)
         input_shell_layout.addWidget(self.input, 1)
 
-        self.quick_agent_btn = QPushButton("+  Agent")
-        self.quick_agent_btn.setObjectName("inlinePaletteBtn")
-        self.quick_agent_btn.setToolTip("Toggle @orbit AI Agent mode")
-        self.quick_agent_btn.setCursor(Qt.PointingHandCursor)
-        self.quick_agent_btn.clicked.connect(self._toggle_orbit_prefix)
+        # Bottom-row controls inside the floating composer container
+        self._composer_compact_level = 0  # 0=wide, 1=medium, 2=narrow (icon-only)
+        self._running_state = False
+        self._folder_display_name = Path(shell.ctx.cwd).name or str(shell.ctx.cwd)
+        self._branch_display_name = ""
+        self._model_display_name = "Auto"
+        self._model_tooltip = "Active AI model"
+        self._agent_mode_label = "Agent"
 
-        self.composer_mode_hint = QLabel("Interactive  ·  Shell & AI")
-        self.composer_mode_hint.setObjectName("contextMetaPill")
+        self.attach_btn = QPushButton()
+        self.attach_btn.setObjectName("composerIconBtn")
+        self.attach_btn.setFixedSize(26, 26)
+        self.attach_btn.setIcon(_composer_icon("plus", "#aeb6c6", 14))
+        self.attach_btn.setIconSize(QSize(14, 14))
+        self.attach_btn.setToolTip("Attach file or workspace action")
+        self.attach_btn.setCursor(Qt.PointingHandCursor)
+        self.attach_btn.clicked.connect(self._show_attach_menu)
 
-        self.run_button = QPushButton("Run  ↵")
-        self.run_button.setObjectName("primaryButton")
-        self.cancel_button = QPushButton("Cancel")
-        self.cancel_button.setObjectName("stopButton")
-        self.cancel_button.setEnabled(False)
-        self.cancel_button.setVisible(False)
+        self.agent_mode_chip = QPushButton("Agent ▾")
+        self.agent_mode_chip.setObjectName("composerChip")
+        self.agent_mode_chip.setIcon(_composer_icon("agent", "#aeb6c6", 13))
+        self.agent_mode_chip.setIconSize(QSize(13, 13))
+        self.agent_mode_chip.setToolTip("Select Agent / Interactive mode & Orbit profile")
+        self.agent_mode_chip.setCursor(Qt.PointingHandCursor)
+        self.agent_mode_chip.clicked.connect(self._show_agent_mode_menu)
 
-        # Attached Copilot-style interactive context strip directly above the composer
-        self.context_strip = QFrame()
-        self.context_strip.setObjectName("contextStripBar")
-        ctx_row = QHBoxLayout(self.context_strip)
-        ctx_row.setContentsMargins(6, 3, 6, 3)
-        ctx_row.setSpacing(4)
-        self.ctx_host_pill = QPushButton("This Computer ▾")
-        self.ctx_host_pill.setObjectName("contextPillBtn")
-        self.ctx_host_pill.setCursor(Qt.PointingHandCursor)
-        self.ctx_host_pill.setToolTip("Local PC actions — Open in Explorer, Copy Path, Switch Drive")
-        self.ctx_host_pill.clicked.connect(self._show_host_menu)
-
-        self.ctx_project_pill = QPushButton(f"📁 {Path(shell.ctx.cwd).name or shell.ctx.cwd} ▾")
-        self.ctx_project_pill.setObjectName("contextPillBtn")
+        self.ctx_project_pill = QPushButton(f"{self._folder_display_name} ▾")
+        self.ctx_project_pill.setObjectName("composerChip")
+        self.ctx_project_pill.setIcon(_composer_icon("folder", "#aeb6c6", 13))
+        self.ctx_project_pill.setIconSize(QSize(13, 13))
         self.ctx_project_pill.setCursor(Qt.PointingHandCursor)
         self.ctx_project_pill.setToolTip("Open a project folder or switch between recent projects")
         self.ctx_project_pill.clicked.connect(self._show_project_menu)
 
-        self.ctx_branch_pill = QLabel("")
-        self.ctx_branch_pill.setObjectName("contextMetaPill")
+        self.ctx_branch_pill = QPushButton("")
+        self.ctx_branch_pill.setObjectName("composerChip")
+        self.ctx_branch_pill.setIcon(_composer_icon("git_branch", "#aeb6c6", 13))
+        self.ctx_branch_pill.setIconSize(QSize(13, 13))
+        self.ctx_branch_pill.setCursor(Qt.PointingHandCursor)
+        self.ctx_branch_pill.setToolTip("Active git branch")
+        self.ctx_branch_pill.clicked.connect(self._show_branch_menu)
+        self.ctx_branch_pill.setVisible(False)
 
-        self.ctx_agent_pill = QPushButton("◈ Orbit")
-        self.ctx_agent_pill.setObjectName("contextPillBtn")
-        self.ctx_agent_pill.setCursor(Qt.PointingHandCursor)
-        self.ctx_agent_pill.setToolTip("Open or hide Orbit AI Panel")
-        self.ctx_agent_pill.clicked.connect(self._toggle_window_orbit)
+        self.model_chip = QPushButton("Auto ▾")
+        self.model_chip.setObjectName("composerChip")
+        self.model_chip.setIcon(_composer_icon("model", "#aeb6c6", 13))
+        self.model_chip.setIconSize(QSize(13, 13))
+        self.model_chip.setCursor(Qt.PointingHandCursor)
+        self.model_chip.setToolTip("Switch AI model or provider")
+        self.model_chip.clicked.connect(self._show_model_menu)
 
-        ctx_row.addWidget(self.ctx_host_pill)
-        ctx_row.addWidget(self.ctx_project_pill)
-        ctx_row.addWidget(self.ctx_branch_pill)
-        ctx_row.addWidget(self.ctx_agent_pill)
-        ctx_row.addStretch(1)
+        self.mode_toggle_frame = QFrame()
+        self.mode_toggle_frame.setObjectName("composerSegToggle")
+        seg_layout = QHBoxLayout(self.mode_toggle_frame)
+        seg_layout.setContentsMargins(2, 2, 2, 2)
+        seg_layout.setSpacing(2)
+        self.seg_shell_btn = QPushButton("Shell")
+        self.seg_shell_btn.setObjectName("composerSegBtn")
+        self.seg_shell_btn.setCheckable(True)
+        self.seg_shell_btn.setChecked(True)
+        self.seg_shell_btn.setCursor(Qt.PointingHandCursor)
+        self.seg_shell_btn.setToolTip("Run native shell commands")
+        self.seg_shell_btn.clicked.connect(lambda: self._set_input_lane("shell"))
+        self.seg_ai_btn = QPushButton("AI")
+        self.seg_ai_btn.setObjectName("composerSegBtn")
+        self.seg_ai_btn.setCheckable(True)
+        self.seg_ai_btn.setChecked(False)
+        self.seg_ai_btn.setCursor(Qt.PointingHandCursor)
+        self.seg_ai_btn.setToolTip("Ask Orbit AI (@orbit)")
+        self.seg_ai_btn.clicked.connect(lambda: self._set_input_lane("ai"))
+        seg_layout.addWidget(self.seg_shell_btn)
+        seg_layout.addWidget(self.seg_ai_btn)
 
-        self.command_dock = HUDFrame()
-        self.command_dock.setObjectName("commandDock")
+        self.palette_inline_btn = QPushButton("Ctrl+K")
+        self.palette_inline_btn.setObjectName("composerHintBtn")
+        self.palette_inline_btn.setToolTip("Open Command Palette (Ctrl+K)")
+        self.palette_inline_btn.setCursor(Qt.PointingHandCursor)
+        self.palette_inline_btn.clicked.connect(self._open_window_palette)
+
+        self.run_button = QPushButton("")
+        self.run_button.setObjectName("composerSendBtn")
+        self.run_button.setFixedSize(34, 34)
+        self.run_button.setIcon(_composer_icon("send_arrow", "#aeb6c6", 16))
+        self.run_button.setIconSize(QSize(16, 16))
+        self.run_button.setCursor(Qt.PointingHandCursor)
+        self.run_button.setToolTip("Run command or ask Orbit (Enter)")
+        self.run_button.setProperty("hasText", False)
+        self.run_button.setProperty("running", False)
+
+        self.cancel_button = QPushButton("")
+        self.cancel_button.setObjectName("stopButton")
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.setVisible(False)
+
+        self.command_dock = ComposerFrame()
+        self.command_dock.width_changed.connect(self._update_composer_responsive)
         dock_v = QVBoxLayout(self.command_dock)
-        dock_v.setContentsMargins(12, 10, 12, 8)
-        dock_v.setSpacing(6)
-
-        top_input_row = QHBoxLayout()
-        top_input_row.setContentsMargins(0, 0, 0, 0)
-        top_input_row.setSpacing(8)
-        self.prompt_glyph = QLabel(">_")
-        self.prompt_glyph.setObjectName("promptBadge")
-        self.prompt_glyph.setFixedSize(34, 30)
-        self.prompt_glyph.setAlignment(Qt.AlignCenter)
-        top_input_row.addWidget(self.prompt_glyph)
-        top_input_row.addWidget(input_shell, 1)
-        dock_v.addLayout(top_input_row)
+        # 4px inset for focus glow ring + (14, 12, 14, 10) container padding
+        dock_v.setContentsMargins(18, 16, 18, 14)
+        dock_v.setSpacing(8)
+        dock_v.addWidget(input_shell)
 
         toolbar_row = QHBoxLayout()
-        toolbar_row.setContentsMargins(2, 0, 2, 0)
-        toolbar_row.setSpacing(8)
-        toolbar_row.addWidget(self.quick_agent_btn)
-        toolbar_row.addWidget(self.composer_mode_hint)
+        toolbar_row.setContentsMargins(0, 0, 0, 0)
+        toolbar_row.setSpacing(6)
+        toolbar_row.addWidget(self.attach_btn, 0, Qt.AlignVCenter)
+        toolbar_row.addWidget(self.agent_mode_chip, 0, Qt.AlignVCenter)
+        toolbar_row.addWidget(self.ctx_project_pill, 0, Qt.AlignVCenter)
+        toolbar_row.addWidget(self.ctx_branch_pill, 0, Qt.AlignVCenter)
         toolbar_row.addStretch(1)
-        toolbar_row.addWidget(self.palette_inline_btn)
-        toolbar_row.addWidget(self.cancel_button)
-        toolbar_row.addWidget(self.run_button)
+        toolbar_row.addWidget(self.model_chip, 0, Qt.AlignVCenter)
+        toolbar_row.addWidget(self.mode_toggle_frame, 0, Qt.AlignVCenter)
+        toolbar_row.addWidget(self.palette_inline_btn, 0, Qt.AlignVCenter)
+        toolbar_row.addWidget(self.run_button, 0, Qt.AlignVCenter)
         dock_v.addLayout(toolbar_row)
 
-        # Stack holding the approval bar, context strip, and calm composer card
+        # Stack holding the approval bar and floating composer card (centered, max-width 820px)
         self.approval_bar = OrbitApprovalBar(self)
         self.dock_container = QWidget()
-        self.dock_container.setMinimumWidth(520)
-        self.dock_container.setMaximumWidth(700)
+        self.dock_container.setMinimumWidth(0)
+        self.dock_container.setMaximumWidth(820)
+        self.dock_container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         dock_container_layout = QVBoxLayout(self.dock_container)
         dock_container_layout.setContentsMargins(0, 0, 0, 0)
-        dock_container_layout.setSpacing(0)
+        dock_container_layout.setSpacing(6)
         dock_container_layout.addWidget(self.approval_bar)
-        ctx_wrap = QHBoxLayout()
-        ctx_wrap.setContentsMargins(10, 4, 10, 0)
-        ctx_wrap.addWidget(self.context_strip, 0)
-        ctx_wrap.addStretch(1)
-        dock_container_layout.addLayout(ctx_wrap)
         dock_container_layout.addWidget(self.command_dock)
 
-        # Centered Calm Copilot-style Hero Landing Container (shown until the first command is fired)
+        # Centered Hero Landing Container (shown until the first command is fired)
         self.hero_container = QWidget()
         hero_v = QVBoxLayout(self.hero_container)
         hero_v.setContentsMargins(24, 24, 24, 36)
@@ -370,37 +741,19 @@ class TerminalSession(QWidget):
         hero_v.addSpacing(18)
 
         self.hero_dock_row = QHBoxLayout()
-        self.hero_dock_row.addStretch(1)
+        self.hero_dock_row.setContentsMargins(0, 0, 0, 0)
+        self.hero_dock_row.setSpacing(0)
+        self.hero_dock_row.addSpacerItem(QSpacerItem(0, 0, QSizePolicy.Expanding, QSizePolicy.Minimum))
         self.hero_dock_row.addWidget(self.dock_container, 1)
-        self.hero_dock_row.addStretch(1)
+        self.hero_dock_row.addSpacerItem(QSpacerItem(0, 0, QSizePolicy.Expanding, QSizePolicy.Minimum))
         hero_v.addLayout(self.hero_dock_row)
-
-        hero_v.addSpacing(8)
-        tip_outer = QHBoxLayout()
-        tip_outer.addStretch(1)
-        self.hero_tip_card = QFrame()
-        self.hero_tip_card.setObjectName("heroTipCard")
-        self.hero_tip_card.setMinimumWidth(520)
-        self.hero_tip_card.setMaximumWidth(700)
-        tip_layout = QHBoxLayout(self.hero_tip_card)
-        tip_layout.setContentsMargins(14, 9, 14, 9)
-        self.hero_tip_label = QLabel(
-            "Tip: Prefix @orbit to plan step-by-step, @orbit /build to implement & verify automatically, "
-            "or double-click any file in the Files panel."
-        )
-        self.hero_tip_label.setObjectName("heroTipLabel")
-        self.hero_tip_label.setWordWrap(True)
-        tip_layout.addWidget(self.hero_tip_label)
-        tip_outer.addWidget(self.hero_tip_card, 1)
-        tip_outer.addStretch(1)
-        hero_v.addLayout(tip_outer)
 
         hero_v.addStretch(12)
 
-        # Bottom Dock Holder (populated when the first command settles the input bar to bottom)
+        # Bottom Dock Holder (centered, max-width 820px, 20px margin from bottom)
         self.bottom_dock_holder = QWidget()
-        self.bottom_dock_layout = QVBoxLayout(self.bottom_dock_holder)
-        self.bottom_dock_layout.setContentsMargins(0, 0, 0, 0)
+        self.bottom_dock_layout = QHBoxLayout(self.bottom_dock_holder)
+        self.bottom_dock_layout.setContentsMargins(0, 4, 0, 10)
         self.bottom_dock_layout.setSpacing(0)
 
         self.header.setVisible(False)
@@ -418,7 +771,7 @@ class TerminalSession(QWidget):
         layout.addWidget(self.bottom_dock_holder)
 
         self.input.textChanged.connect(self._on_input_text_changed)
-        self.run_button.clicked.connect(self.run_command)
+        self.run_button.clicked.connect(self._on_send_or_stop_clicked)
         self.input.returnPressed.connect(self.run_command)
         self.cancel_button.clicked.connect(self.request_cancel)
         self.clear_button.clicked.connect(self.clear_console)
@@ -445,8 +798,9 @@ class TerminalSession(QWidget):
             self.append_system("RiftShell ready. Native shell, /slash system tools, and @orbit AI share this terminal.")
         else:
             self.append_error(dependency_error)
-        self.input.setPlaceholderText("Pitch your idea with @orbit, run a shell command, or type /help...")
+        self.input.setPlaceholderText("Ask Orbit or run a command... (@orbit, /help)")
         self.refresh_workspace_context()
+        self._refresh_model_chip()
         self._set_running(self.is_busy)
         self.apply_preferences(preferences)
 
@@ -461,18 +815,71 @@ class TerminalSession(QWidget):
         self.input.setCursorPosition(len(self.input.text()))
         self.input.setFocus()
 
+    def _set_input_lane(self, lane: str) -> None:
+        current = self.input.text()
+        if lane == "ai":
+            if not is_orbit_prefix(current):
+                stripped = current.lstrip()
+                self.input.setText(f"@orbit {stripped}" if stripped else "@orbit ")
+        else:
+            if is_orbit_prefix(current):
+                cleaned = re.sub(r"^\s*@(?:orbit|o)\s*:?\s*", "", current, flags=re.IGNORECASE)
+                self.input.setText(cleaned)
+        self.input.setCursorPosition(len(self.input.text()))
+        self.input.setFocus()
+
+    def _refresh_chip_labels(self) -> None:
+        lvl = self._composer_compact_level
+        if lvl >= 2:
+            self.agent_mode_chip.setText("")
+            self.ctx_project_pill.setText("")
+            self.ctx_branch_pill.setText("")
+            self.model_chip.setText("")
+            self.palette_inline_btn.setVisible(False)
+        elif lvl == 1:
+            self.agent_mode_chip.setText(f"{self._agent_mode_label} ▾")
+            self.ctx_project_pill.setText(f"{_truncate_text(self._folder_display_name, 12)} ▾")
+            self.ctx_branch_pill.setText(_truncate_text(self._branch_display_name, 10) if self._branch_display_name else "")
+            self.model_chip.setText(f"{_truncate_text(self._model_display_name, 10)} ▾")
+            self.palette_inline_btn.setVisible(False)
+        else:
+            self.agent_mode_chip.setText(f"{self._agent_mode_label} ▾")
+            self.ctx_project_pill.setText(f"{_truncate_text(self._folder_display_name, 18)} ▾")
+            self.ctx_branch_pill.setText(_truncate_text(self._branch_display_name, 16) if self._branch_display_name else "")
+            self.model_chip.setText(f"{_truncate_text(self._model_display_name, 16)} ▾")
+            self.palette_inline_btn.setVisible(True)
+
+    def _update_composer_responsive(self, width: int) -> None:
+        if width < 500:
+            level = 2
+        elif width < 640:
+            level = 1
+        else:
+            level = 0
+        if level != self._composer_compact_level:
+            self._composer_compact_level = level
+            self._refresh_chip_labels()
+
+    def _refresh_model_chip(self) -> None:
+        short, full = _resolve_active_model(self.preferences)
+        self._model_display_name = short
+        self._model_tooltip = f"{full}\nClick to switch provider or open settings"
+        self.model_chip.setToolTip(self._model_tooltip)
+        self._refresh_chip_labels()
+
     def refresh_workspace_context(self) -> None:
         cwd_path = Path(self.shell.ctx.cwd)
         folder = cwd_path.name or str(cwd_path)
-        self.ctx_project_pill.setText(f"📁 {folder} ▾")
+        self._folder_display_name = folder
         self.ctx_project_pill.setToolTip(f"{cwd_path}\nClick to open or switch project folder")
         branch = _fast_git_branch(cwd_path)
+        self._branch_display_name = branch
         if branch:
-            self.ctx_branch_pill.setText(f"·  Branch  ·  {branch}")
+            self.ctx_branch_pill.setToolTip(f"Git branch: {branch}\nClick for quick git actions")
             self.ctx_branch_pill.setVisible(True)
         else:
-            self.ctx_branch_pill.setText("")
             self.ctx_branch_pill.setVisible(False)
+        self._refresh_chip_labels()
 
     def switch_directory(self, target_dir: Path | str) -> bool:
         """Switch this terminal session and live native shell directly to ``target_dir``."""
@@ -488,12 +895,13 @@ class TerminalSession(QWidget):
         self.session_changed.emit()
         return True
 
-    def _show_host_menu(self) -> None:
+    def _show_attach_menu(self) -> None:
         menu = QMenu(self)
         cwd_str = str(self.shell.ctx.cwd)
+        attach_file = menu.addAction("Attach File to Prompt…")
+        menu.addSeparator()
         open_exp = menu.addAction("Open Current Folder in File Explorer")
         copy_path = menu.addAction("Copy Current Folder Path")
-        menu.addSeparator()
         drives_menu = menu.addMenu("Switch Drive")
         drive_actions = {}
         for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
@@ -502,12 +910,28 @@ class TerminalSession(QWidget):
                 act = drives_menu.addAction(f"{letter}:\\")
                 drive_actions[act] = drive_root
         menu.addSeparator()
+        toggle_orbit = menu.addAction("Toggle Orbit AI Panel")
         health_act = menu.addAction("Run System Health Check (/health)")
 
-        chosen = menu.exec(self.ctx_host_pill.mapToGlobal(QPoint(0, self.ctx_host_pill.height() + 4)))
+        chosen = menu.exec(self.attach_btn.mapToGlobal(QPoint(0, self.attach_btn.height() + 4)))
         if chosen is None:
             return
-        if chosen is open_exp:
+        if chosen is attach_file:
+            picked, _ = QFileDialog.getOpenFileName(self, "Attach File to Prompt", cwd_str)
+            if picked:
+                try:
+                    rel = str(Path(picked).resolve().relative_to(Path(cwd_str).resolve()))
+                except Exception:
+                    rel = picked
+                current = self.input.text()
+                if not current.strip():
+                    self.input.setText(f"@orbit {rel} ")
+                elif current.endswith((" ", "\n")):
+                    self.input.setText(f"{current}{rel} ")
+                else:
+                    self.input.setText(f"{current} {rel} ")
+                self.input.setFocus()
+        elif chosen is open_exp:
             try:
                 os.startfile(cwd_str)  # type: ignore[attr-defined]
             except Exception:
@@ -516,8 +940,112 @@ class TerminalSession(QWidget):
             QApplication.clipboard().setText(cwd_str)
         elif chosen in drive_actions:
             self.switch_directory(drive_actions[chosen])
+        elif chosen is toggle_orbit:
+            self._toggle_window_orbit()
         elif chosen is health_act:
             self._run_slash_command("/health")
+
+    def _show_agent_mode_menu(self) -> None:
+        menu = QMenu(self)
+        in_orbit = is_orbit_prefix(self.input.text())
+        agent_act = menu.addAction("Agent (@orbit)")
+        agent_act.setCheckable(True)
+        agent_act.setChecked(in_orbit)
+        interactive_act = menu.addAction("Interactive (Shell)")
+        interactive_act.setCheckable(True)
+        interactive_act.setChecked(not in_orbit)
+
+        profile_actions = {}
+        try:
+            modes, selected = load_mode_preferences()
+        except Exception:
+            modes, selected = (), None
+        if modes:
+            menu.addSeparator()
+            for mode in modes:
+                act = menu.addAction(f"Profile: {mode.name}")
+                act.setCheckable(True)
+                act.setChecked(selected is not None and mode.name == selected.name)
+                profile_actions[act] = mode.name
+
+        menu.addSeparator()
+        config_modes = menu.addAction("Configure Orbit Modes…")
+
+        chosen = menu.exec(self.agent_mode_chip.mapToGlobal(QPoint(0, self.agent_mode_chip.height() + 4)))
+        if chosen is None:
+            return
+        if chosen is agent_act:
+            self._set_input_lane("ai")
+        elif chosen is interactive_act:
+            self._set_input_lane("shell")
+        elif chosen in profile_actions:
+            settings = QSettings("RiftShell", "RiftShell")
+            settings.setValue("ai/mode", profile_actions[chosen])
+            settings.sync()
+            win = self.window()
+            if hasattr(win, "orbit") and hasattr(win.orbit, "_reload_modes"):
+                win.orbit._reload_modes()
+        elif chosen is config_modes:
+            from ui.orbit_modes import OrbitModesDialog
+
+            dialog = OrbitModesDialog(self)
+            if dialog.exec():
+                win = self.window()
+                if hasattr(win, "orbit") and hasattr(win.orbit, "_reload_modes"):
+                    win.orbit._reload_modes()
+
+    def _show_branch_menu(self) -> None:
+        if not self._branch_display_name:
+            return
+        menu = QMenu(self)
+        copy_branch = menu.addAction(f"Copy branch '{self._branch_display_name}'")
+        status_act = menu.addAction("Run git status")
+        diff_act = menu.addAction("Run git diff --stat")
+        chosen = menu.exec(self.ctx_branch_pill.mapToGlobal(QPoint(0, self.ctx_branch_pill.height() + 4)))
+        if chosen is None:
+            return
+        if chosen is copy_branch:
+            QApplication.clipboard().setText(self._branch_display_name)
+        elif chosen is status_act:
+            self.input.setText("git status")
+            self.run_command()
+        elif chosen is diff_act:
+            self.input.setText("git diff --stat")
+            self.run_command()
+
+    def _show_model_menu(self) -> None:
+        menu = QMenu(self)
+        active = str(self.preferences.get("ai_provider", "auto") or "auto").strip().lower()
+        provider_options = [
+            ("auto", "Auto (Best Available)"),
+            ("nvidia", f"NVIDIA NIM ({self.preferences.get('nvidia_model') or 'default'})"),
+            ("openai", f"OpenAI ({self.preferences.get('openai_model') or 'gpt-4.1'})"),
+            ("groq", f"Groq ({self.preferences.get('groq_model') or 'llama-3.3-70b-versatile'})"),
+            ("ollama", f"Ollama ({self.preferences.get('ollama_model') or 'local'})"),
+        ]
+        prov_actions = {}
+        for key, label in provider_options:
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(active == key)
+            prov_actions[act] = key
+        menu.addSeparator()
+        open_settings_act = menu.addAction("Model & Provider Settings…")
+
+        chosen = menu.exec(self.model_chip.mapToGlobal(QPoint(0, self.model_chip.height() + 4)))
+        if chosen is None:
+            return
+        win = self.window()
+        if chosen in prov_actions:
+            updated = dict(self.preferences)
+            updated["ai_provider"] = prov_actions[chosen]
+            if hasattr(win, "save_preferences"):
+                win.save_preferences(updated)
+            else:
+                self.preferences = updated
+                self._refresh_model_chip()
+        elif chosen is open_settings_act and hasattr(win, "open_settings"):
+            win.open_settings()
 
     def _show_project_menu(self) -> None:
         win = self.window()
@@ -530,30 +1058,82 @@ class TerminalSession(QWidget):
         if hasattr(win, "toggle_orbit"):
             win.toggle_orbit()
 
-    def _on_input_text_changed(self, text: str):
+    def _sync_send_button_state(self, running: bool | None = None) -> None:
+        if running is None:
+            running = bool(self._running_state or self.is_busy)
+        has_text = bool(self.input.text().strip())
+        orbit_mode = is_orbit_prefix(self.input.text())
+        slash_mode = not orbit_mode and is_slash_prefix(self.input.text())
+
+        changed = False
+        if self.run_button.property("running") != running:
+            self.run_button.setProperty("running", running)
+            changed = True
+        if self.run_button.property("hasText") != (has_text and not running):
+            self.run_button.setProperty("hasText", has_text and not running)
+            changed = True
+        if changed:
+            self.run_button.style().unpolish(self.run_button)
+            self.run_button.style().polish(self.run_button)
+
+        if running:
+            self.run_button.setEnabled(True)
+            self.run_button.setIcon(_composer_icon("stop_square", "#F4F0FA", 16))
+            self.run_button.setToolTip("Stop running command")
+        elif has_text:
+            self.run_button.setEnabled(True)
+            self.run_button.setIcon(_composer_icon("send_arrow", "#FFFFFF", 16))
+            if orbit_mode:
+                self.run_button.setToolTip("Ask Orbit (Enter)")
+            elif slash_mode:
+                self.run_button.setToolTip("Run /cmd (Enter)")
+            else:
+                self.run_button.setToolTip("Run command (Enter)")
+        else:
+            self.run_button.setEnabled(True)
+            self.run_button.setIcon(_composer_icon("send_arrow", "#7D8596", 16))
+            self.run_button.setToolTip("Ask Orbit or run a command (Enter)")
+
+    def _on_send_or_stop_clicked(self) -> None:
+        if self._running_state or self.is_busy:
+            self.request_cancel()
+        else:
+            self.run_command()
+
+    def _on_input_text_changed(self, text: str | None = None):
+        if text is None:
+            text = self.input.text()
         orbit_mode = is_orbit_prefix(text)
         slash_mode = not orbit_mode and is_slash_prefix(text)
         if self.command_dock.property("orbitActive") != orbit_mode:
             self.command_dock.setProperty("orbitActive", orbit_mode)
-            self.command_dock.style().unpolish(self.command_dock)
-            self.command_dock.style().polish(self.command_dock)
+            self.command_dock.update()
+
+        self.seg_ai_btn.blockSignals(True)
+        self.seg_shell_btn.blockSignals(True)
+        self.seg_ai_btn.setChecked(orbit_mode)
+        self.seg_shell_btn.setChecked(not orbit_mode)
+        self.seg_ai_btn.blockSignals(False)
+        self.seg_shell_btn.blockSignals(False)
+
+        if self.agent_mode_chip.property("active") != orbit_mode:
+            self.agent_mode_chip.setProperty("active", orbit_mode)
+            self.agent_mode_chip.style().unpolish(self.agent_mode_chip)
+            self.agent_mode_chip.style().polish(self.agent_mode_chip)
+
         if orbit_mode:
             self.orbit_chip.setText("◈ ORBIT")
             self.orbit_chip.setVisible(True)
-            self.prompt_glyph.setText("◈")
-            self.composer_mode_hint.setText("Agent  ·  Project & Codebase")
-            self.run_button.setText("Ask Orbit  ↵")
+            self._agent_mode_label = "Agent"
         elif slash_mode:
             self.orbit_chip.setText("/ SYSTEM")
             self.orbit_chip.setVisible(True)
-            self.prompt_glyph.setText("/")
-            self.composer_mode_hint.setText("System  ·  Slash Control")
-            self.run_button.setText("Run /cmd  ↵")
+            self._agent_mode_label = "System"
         else:
             self.orbit_chip.setVisible(False)
-            self.prompt_glyph.setText(">_")
-            self.composer_mode_hint.setText("Interactive  ·  Shell & AI")
-            self.run_button.setText("Run  ↵")
+            self._agent_mode_label = "Agent"
+        self._refresh_chip_labels()
+        self._sync_send_button_state()
 
     def show_orbit_approval(self, headline: str, detail: str = "") -> None:
         self._settle_to_bottom()
@@ -575,8 +1155,10 @@ class TerminalSession(QWidget):
         self.hero_container.setVisible(False)
         self.hero_dock_row.removeWidget(self.dock_container)
         self.dock_container.setMinimumWidth(0)
-        self.dock_container.setMaximumWidth(16777215)
-        self.bottom_dock_layout.addWidget(self.dock_container)
+        self.dock_container.setMaximumWidth(820)
+        self.bottom_dock_layout.addSpacerItem(QSpacerItem(0, 0, QSizePolicy.Expanding, QSizePolicy.Minimum))
+        self.bottom_dock_layout.addWidget(self.dock_container, 1)
+        self.bottom_dock_layout.addSpacerItem(QSpacerItem(0, 0, QSizePolicy.Expanding, QSizePolicy.Minimum))
         self.header.setVisible(True)
         self.console_stack.setVisible(True)
         self.bottom_dock_holder.setVisible(True)
@@ -664,13 +1246,20 @@ class TerminalSession(QWidget):
         )
         self.legacy_completer.popup().setFont(font)
         self.console.setFont(font)
-        self.input.setFont(font)
+        composer_font = QFont("IBM Plex Mono")
+        composer_font.setPixelSize(14)
+        composer_font.setStyleHint(QFont.Monospace)
+        composer_font.setFixedPitch(True)
+        self.input.setFont(composer_font)
+        self.input._apply_placeholder_palette()
+        theme = self._theme()
+        self.command_dock.set_accent_color(theme.accent)
+        self._refresh_model_chip()
         if hasattr(self, "orbit_drawer"):
-            self.orbit_drawer.apply_theme(self._theme(), font)
+            self.orbit_drawer.apply_theme(theme, font)
         self.name_label.setFont(QFont("Cascadia Code", 10, QFont.Bold))
         if self.native:
             self.native_console.setFont(font)
-            theme = self._theme()
             self.native_console.set_colors(theme.text, theme.terminalBg, theme.selection, theme.accent)
             self.native_console._resize_screen()
 
@@ -955,12 +1544,13 @@ class TerminalSession(QWidget):
 
     def _set_running(self, running: bool):
         was_running = not self.input.isEnabled()
+        self._running_state = bool(running)
         focus = QApplication.focusWidget()
         self.input.setEnabled(not running)
-        self.run_button.setEnabled(not running)
         self.clear_button.setEnabled(not running)
         self.cancel_button.setEnabled(running)
-        self.cancel_button.setVisible(running)
+        self.cancel_button.setVisible(False)
+        self._sync_send_button_state(running)
         self.state_label.setText("RUNNING" if running else "READY")
         if was_running and not running and focus is not None and self.isAncestorOf(focus):
             self.input.setFocus(Qt.OtherFocusReason)
