@@ -11,7 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from ai.actions import AgentAction
 from ai.config import AIConfig
-from ai.desktop_settings import load_desktop_config
+from ai.desktop_settings import load_desktop_config, load_mode_preferences
 from ai.llm import MemoryManager
 from ai.modes import OrbitMode, decode_modes, default_modes, encode_modes, estimated_tokens, modes_from_env
 from ai.provider_runtime import ProviderRuntime
@@ -22,6 +22,27 @@ from test_workspace_agent import SequencedGemini
 
 
 class ModeConfigurationTests(unittest.TestCase):
+    def test_stock_output_budgets_upgrade_without_overriding_custom_profiles(self):
+        _, high, agentic = default_modes()
+        self.assertEqual((high.output_tokens, agentic.output_tokens), (32_768, 32_768))
+        old_high = OrbitMode(
+            name="High", prompt_tokens=32_000, output_tokens=4_096,
+            history_turns=12, max_files=16, file_chars=16_000, max_steps=8,
+            inspection_passes=3, compact_prompt=False,
+        )
+        custom = replace(high, output_tokens=6_000)
+        for saved, expected in (
+            (old_high, 32_768),
+            (replace(high, output_tokens=8_192), 32_768),
+            (replace(agentic, output_tokens=16_384), 32_768),
+            (custom, 6_000),
+        ):
+            with self.subTest(mode=saved):
+                settings = FakeSettings({"ai/modes": encode_modes((saved,)), "ai/mode": saved.name})
+                modes, selected = load_mode_preferences(settings=settings)
+                self.assertEqual(selected.output_tokens, expected)
+                self.assertEqual(modes[0], replace(saved, output_tokens=expected))
+
     def test_custom_names_and_budgets_round_trip_without_name_based_behaviour(self):
         custom = replace(OrbitMode(), name="My shell", output_tokens=512, max_files=2)
         self.assertEqual(decode_modes(encode_modes((custom,))), (custom,))

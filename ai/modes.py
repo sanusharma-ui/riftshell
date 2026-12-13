@@ -52,13 +52,13 @@ def default_modes() -> tuple[OrbitMode, ...]:
     return (
         OrbitMode(),  # Balanced - compact shell assistance & deterministic baseline
         OrbitMode(
-            name="High", prompt_tokens=64_000, output_tokens=8_192, history_turns=16,
+            name="High", prompt_tokens=64_000, output_tokens=32_768, history_turns=16,
             max_files=32, file_chars=48_000, max_steps=16, inspection_passes=6,
             compact_prompt=False,
         ),
         # Agentic (256K): Full Claude-Code / Antigravity style 256K context & multi-step coding.
         OrbitMode(
-            name="Agentic", prompt_tokens=CONTEXT_256K, output_tokens=16_384, history_turns=18,
+            name="Agentic", prompt_tokens=CONTEXT_256K, output_tokens=32_768, history_turns=18,
             max_files=120, file_chars=160_000, max_steps=50, inspection_passes=15,
             compact_prompt=False,
         ),

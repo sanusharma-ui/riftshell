@@ -372,7 +372,7 @@ class ActiveDirectoryAndLocalLLM256KTests(unittest.TestCase):
         modes = default_modes()
         agentic = next(m for m in modes if m.name == "Agentic")
         self.assertEqual(agentic.prompt_tokens, CONTEXT_256K)
-        self.assertEqual(agentic.output_tokens, 16_384)
+        self.assertEqual(agentic.output_tokens, 32_768)
         self.assertGreaterEqual(agentic.max_steps, 40)
 
         # Legacy 8K Agentic preset in QSettings upgrades automatically to 256K

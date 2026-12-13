@@ -9,7 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QSettings
 
 from ai.config import AIConfig
-from ai.modes import CONTEXT_256K, OrbitMode, decode_modes, select_mode
+from ai.modes import CONTEXT_256K, OrbitMode, decode_modes, default_modes, select_mode
 
 
 def resolve_active_workspace_root(
@@ -184,7 +184,7 @@ def _upgrade_legacy_agentic_modes(modes: tuple[OrbitMode, ...]) -> tuple[OrbitMo
                 OrbitMode(
                     name=item.name,
                     prompt_tokens=CONTEXT_256K,
-                    output_tokens=16_384,
+                    output_tokens=default_modes()[2].output_tokens,
                     history_turns=18,
                     max_files=120,
                     file_chars=160_000,
@@ -198,12 +198,31 @@ def _upgrade_legacy_agentic_modes(modes: tuple[OrbitMode, ...]) -> tuple[OrbitMo
     return tuple(upgraded)
 
 
+def _upgrade_stock_output_budgets(modes: tuple[OrbitMode, ...]) -> tuple[OrbitMode, ...]:
+    """Raise only untouched stock profiles; keep user-edited budgets intact."""
+    _, high, agentic = default_modes()
+    old_high = OrbitMode(
+        name="High", prompt_tokens=32_000, output_tokens=4_096,
+        history_turns=12, max_files=16, file_chars=16_000, max_steps=8,
+        inspection_passes=3, compact_prompt=False,
+    )
+    stock_budgets = {
+        old_high: high.output_tokens,
+        replace(high, output_tokens=8_192): high.output_tokens,
+        replace(agentic, output_tokens=16_384): agentic.output_tokens,
+    }
+    return tuple(replace(mode, output_tokens=stock_budgets[mode]) if mode in stock_budgets else mode
+                 for mode in modes)
+
+
 def load_mode_preferences(config=None, settings=None):
     """Read non-secret mode preferences without accessing the credential store."""
     config = config or AIConfig.from_env()
     settings = settings or QSettings("RiftShell", "RiftShell")
     modes = (
-        _upgrade_legacy_agentic_modes(decode_modes(settings.value("ai/modes", "", type=str)))
+        _upgrade_stock_output_budgets(
+            _upgrade_legacy_agentic_modes(decode_modes(settings.value("ai/modes", "", type=str)))
+        )
         if settings.contains("ai/modes")
         else config.orbit_modes
     )

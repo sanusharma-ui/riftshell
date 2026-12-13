@@ -1399,7 +1399,7 @@ class AgentPlanner(LocalFallbackMixin):
     ) -> ProviderTurnResult:
         self._ensure_provider(provider)
         tokens = max_output_tokens or self.mode.output_tokens
-        budget_msg = self._output_budget_message()
+        budget_msg = self._output_budget_message(tokens)
         if provider == "nvidia":
             mon = _temp_monitor()
             setting = getattr(self.config, "nvidia_thinking", "auto")
@@ -1537,9 +1537,9 @@ class AgentPlanner(LocalFallbackMixin):
             "ollama", prompt, conversation=conversation, max_output_tokens=max_output_tokens
         ).text
 
-    def _output_budget_message(self) -> str:
+    def _output_budget_message(self, tokens: int | None = None) -> str:
         return (
-            f"The response reached the {self.mode.output_tokens}-token output limit for {self.mode.name}. "
+            f"The response reached the {tokens or self.mode.output_tokens}-token output limit for {self.mode.name}. "
             "No action was taken from the incomplete response. Narrow the task or raise the output limit in Orbit modes."
         )
 

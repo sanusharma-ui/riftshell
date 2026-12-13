@@ -7,19 +7,20 @@ can duplicate/remove profiles, including profiles with your own names. Saving
 persists across restarts and applies to new tasks. An existing task retains its
 selected mode, provider configuration and approval flow.
 
-| Setting | Balanced default | High default |
-| --- | ---: | ---: |
-| Estimated prompt tokens per request | 4,500 | 32,000 |
-| Maximum generated tokens per request | 768 | 4,096 |
-| Recent conversation turns sent | 3 | 12 |
-| Files inspected per task | 3 | 16 |
-| Characters per file | 4,000 | 16,000 |
-| Planning decisions / execution steps | 4 | 8 |
-| Inspection passes per task | 2 | 3 |
-| Prompt style | Compact | Full |
+| Setting | Balanced default | High default | Agentic default |
+| --- | ---: | ---: | ---: |
+| Estimated prompt tokens per request | 4,500 | 64,000 | 262,144 |
+| Maximum generated tokens per request | 768 | 32,768 | 32,768 |
+| Recent conversation turns sent | 3 | 16 | 18 |
+| Files inspected per task | 3 | 32 | 120 |
+| Characters per file | 4,000 | 48,000 | 160,000 |
+| Planning decisions / execution steps | 4 | 16 | 50 |
+| Inspection passes per task | 2 | 6 | 15 |
+| Prompt style | Compact | Full | Full |
 
-These are editable starting values, not branches keyed to the strings `Balanced`
-or `High`. The planner uses the chosen profile's fields. It never increases them
+These are editable starting values, not branches keyed to the profile names.
+Saved, untouched older High and Agentic presets receive the new output budget on
+load; custom budgets remain unchanged. The planner uses the chosen profile's fields. It never increases them
 because the user says "detailed", omits "briefly", or submits a difficult task.
 
 The compact internal prompt asks for practical, concise shell assistance. For
@@ -49,7 +50,7 @@ inspections. Oversized context is visibly marked in the model prompt. Stored
 conversation history is not deleted when reducing the turns sent. Whole command
 catalog entries are retained so executable syntax is never cut in half.
 
-Output caps are passed to all providers: Groq `max_completion_tokens` (through
+Output caps are passed to all providers: NVIDIA NIM `max_tokens`, Groq `max_completion_tokens` (through
 `extra_body` for compatibility with older installed SDKs), Gemini
 `max_output_tokens`, and Ollama `num_predict`. A workspace action response stopped by the
 output limit is discarded before action execution and does not cause automatic
