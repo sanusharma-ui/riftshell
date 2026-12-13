@@ -8,6 +8,7 @@ seamless suspend/resume across human-approved file writes and privileged shell c
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -169,6 +170,21 @@ def _compile_staged_code_write(
     )
 
 
+_DIR_CHANGE_CMD_RE = re.compile(
+    r"(?:^|(?:&&|\|\||;)\s*)(?:(?:run|exec|native)\s+)?"
+    r"(?:(?:goto|cd|chdir|set-location|sl|pushd|popd)(?:\s|$)|[a-zA-Z]:(?:\s|$))",
+    re.IGNORECASE,
+)
+
+
+def is_directory_change_command(command: str) -> bool:
+    """Return True when ``command`` intentionally changes the shell's working directory."""
+    text = str(command or "").strip()
+    if not text:
+        return False
+    return bool(_DIR_CHANGE_CMD_RE.search(text))
+
+
 def resume_suspended_tool_loop(
     planner: Any,
     suspended: SuspendedToolLoop,
@@ -184,7 +200,21 @@ def resume_suspended_tool_loop(
     suspended.consumed = True
     current = planner.current_dir_provider() if planner.current_dir_provider else planner.config.workspace_root
     root = planner.effective_workspace_root(current) if callable(getattr(planner, "effective_workspace_root", None)) else planner.config.workspace_root
-    if Path(current).resolve(strict=False) != suspended.cwd or Path(root).resolve(strict=False) != suspended.workspace_root:
+    resolved_current = Path(current).resolve(strict=False)
+    resolved_root = Path(root).resolve(strict=False)
+    if resolved_current != suspended.cwd or resolved_root != suspended.workspace_root:
+        expected_dir_change = (
+            suspended.pending_action_kind == "shell"
+            and not suspended.staged_files
+            and last_observation.get("success") is True
+            and is_directory_change_command(
+                suspended.pending_command or str(last_observation.get("command", ""))
+            )
+        )
+        if expected_dir_change:
+            suspended.cwd = resolved_current
+            suspended.workspace_root = resolved_root
+    if resolved_current != suspended.cwd or resolved_root != suspended.workspace_root:
         return AgentAction("respond", "The task directory or workspace changed. Start a fresh request; queued actions were not executed.", outcome="incomplete"), [], suspended.active_provider
     if (callable(getattr(planner, "cancelled", None)) and planner.cancelled()) or (
         last_observation.get("cancelled") is True
@@ -243,7 +273,7 @@ def resume_suspended_tool_loop(
         if ok:
             suspended.verification_pending.update(
                 str(path) for path in suspended.staged_files
-                if path.suffix.lower() not in {".md", ".txt", ".rst"}
+                if path.suffix.lower() not in {".md", ".txt", ".rst", ".html", ".htm", ".css", ".svg"}
             )
         # Success reads real disk. Failure must re-inspect disk, not reuse a stale proposal.
         suspended.staged_files.clear()
@@ -536,10 +566,21 @@ def resolve_tool_calls_turn(
             review_messages.append("Review warnings:\n" + "\n".join(warnings))
         # Native tool actions always return their actual execution result to the loop.
         # This does not authorize any additional effects or change direct shell behavior.
-        action = _compile_staged_code_write(
-            executor, staged_raw_paths, review_messages, continue_after_result=True,
+        static_only = bool(executor.staged_files) and all(
+            path.suffix.lower() in {".md", ".txt", ".rst", ".html", ".htm", ".css", ".svg"}
+            for path in executor.staged_files
         )
-        _save_state(action, remaining)
+        has_unfinished_plan = any(
+            str(it.get("status", "")).lower() != "done"
+            for it in (executor.plan_state.get("items") or ())
+            if isinstance(it, dict)
+        )
+        should_continue = bool(remaining or verification_pending or has_unfinished_plan or not static_only)
+        action = _compile_staged_code_write(
+            executor, staged_raw_paths, review_messages, continue_after_result=should_continue,
+        )
+        if should_continue:
+            _save_state(action, remaining)
         return action, all_errors, active_provider
 
     def _incomplete():

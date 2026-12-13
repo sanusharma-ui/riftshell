@@ -786,6 +786,8 @@ class TelemetryMonitor:
             run = self._get_run_locked(run_id)
             if run is None:
                 return None
+            if run.status == "awaiting_approval" and kind != "approval":
+                run.status = "running"
             if phase:
                 run.current_phase = phase
             run.current_activity = f"{title}{f' ({badge})' if badge else ''}"[:160]
@@ -903,6 +905,8 @@ class TelemetryMonitor:
             if run is None:
                 return
             is_first_for_provider = (run.active_provider != provider) or (run.active_model != model)
+            if run.status == "awaiting_approval":
+                run.status = "running"
             run.active_provider = provider
             run.active_model = model
             run.current_phase = "Thinking"
@@ -1226,6 +1230,8 @@ class TelemetryMonitor:
             if run is None:
                 return
             name = str(tool_name or "tool")
+            if run.status == "awaiting_approval":
+                run.status = "running"
             clean_args = redact_secrets(arguments if isinstance(arguments, dict) else {})
             stat = run.tool_stats.setdefault(
                 name,
@@ -1296,6 +1302,8 @@ class TelemetryMonitor:
             if run is None:
                 return
             name = str(tool_name or "tool")
+            if run.status == "awaiting_approval":
+                run.status = "running"
             open_info = run._open_tool_events.pop(call_id, None)
             if duration_ms is None:
                 if open_info is not None:

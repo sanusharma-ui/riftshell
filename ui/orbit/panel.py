@@ -1118,6 +1118,17 @@ class OrbitPanel(QFrame):
             self.approve_button.setText("✓  Approve & run")
             self._set_pending_approval(False)
             self.executing = True
+            if mon := _temp_monitor():
+                mon.record_event(
+                    category="approval",
+                    kind="approved",
+                    title=f"Approved {action.action}",
+                    badge=action.command[:90] if action.command else (
+                        ", ".join(f.path for f in action.files)[:90] if action.files else action.action
+                    ),
+                    status="running",
+                    phase="Executing",
+                )
             self.action_requested.emit(action, True, snapshots)
             if action.action == "code_write":
                 self._append("Orbit", "Approved. Applying the reviewed file changes with backups.")
@@ -1274,7 +1285,12 @@ class OrbitPanel(QFrame):
                 details={"output": str(result.output or "")[:2000], "success": bool(result.success)},
             )
         self._append("Orbit", result.output)
-        if self._observe_result(result):
+        continue_after_result = bool(
+            self.task
+            and self.task.pending
+            and self.task.pending.continue_after_result
+        )
+        if self._observe_result(result, continue_after_result):
             return
         if result.success:
             self._stream("Orbit", f"The approved file changes were applied successfully.\n\n{result.output}")

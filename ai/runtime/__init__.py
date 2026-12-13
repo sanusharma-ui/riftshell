@@ -15,7 +15,12 @@ from ai.runtime.task_manager import (
     cleanup_background_tasks,
     get_background_task_manager,
 )
-from ai.runtime.tool_loop import SuspendedToolLoop, resolve_tool_calls_turn, resume_suspended_tool_loop
+from ai.runtime.tool_loop import (
+    SuspendedToolLoop,
+    is_directory_change_command,
+    resolve_tool_calls_turn,
+    resume_suspended_tool_loop,
+)
 
 __all__ = [
     "BackgroundTaskManager",
@@ -35,6 +40,7 @@ __all__ = [
     "extract_working_memory",
     "format_plan_checklist",
     "get_background_task_manager",
+    "is_directory_change_command",
     "resolve_tool_calls_turn",
     "resume_suspended_tool_loop",
 ]

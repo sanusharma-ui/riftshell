@@ -1472,7 +1472,18 @@ class MainWindow(QMainWindow):
         if getattr(self, "_close_fade_running", False):
             event.ignore()
             return
-        if any(worker.isRunning() for worker in self.orbit.findChildren(QThread)):
+        active_orbit_worker = (
+            self.orbit.worker is not None
+            and self.orbit.worker.isRunning()
+            and self.orbit.task is not None
+            and not self.orbit.task.stopped
+        )
+        active_agent_worker = (
+            self.orbit._agent_worker is not None
+            and self.orbit._agent_worker.isRunning()
+            and not self.orbit._agent_worker.stopped
+        )
+        if active_orbit_worker or active_agent_worker:
             QMessageBox.warning(
                 self,
                 "Orbit is thinking",
@@ -1481,6 +1492,11 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self.orbit.stop_task()
+        for lingering in self.orbit.findChildren(QThread):
+            if lingering.isRunning():
+                lingering.wait(150)
+                if lingering.isRunning():
+                    lingering.setParent(None)
         if self._orbit_write_worker and self._orbit_write_worker.isRunning():
             QMessageBox.warning(
                 self,

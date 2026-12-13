@@ -49,6 +49,7 @@ from ai.runtime import (
     decode_json_value,
     extract_json_envelope,
     extract_json_tool_calls,
+    is_directory_change_command,
     resolve_tool_calls_turn,
     resume_suspended_tool_loop,
 )
@@ -616,7 +617,23 @@ class AgentPlanner(LocalFallbackMixin):
         current_cwd = self.current_dir_provider() if self.current_dir_provider else self.config.workspace_root
         suspended = getattr(self, "_suspended_tool_loop", None)
         if suspended is not None and observations:
-            if Path(current_cwd).resolve(strict=False) == suspended.cwd:
+            resolved_cwd = Path(current_cwd).resolve(strict=False)
+            last_obs = observations[-1]
+            expected_dir_change = (
+                suspended.pending_action_kind == "shell"
+                and not suspended.staged_files
+                and last_obs.get("success") is True
+                and is_directory_change_command(
+                    suspended.pending_command or str(last_obs.get("command", ""))
+                )
+            )
+            if expected_dir_change and resolved_cwd != suspended.cwd:
+                suspended.cwd = resolved_cwd
+                if callable(getattr(self, "effective_workspace_root", None)):
+                    suspended.workspace_root = Path(
+                        self.effective_workspace_root(resolved_cwd)
+                    ).resolve(strict=False)
+            if resolved_cwd == suspended.cwd:
                 action, errors, provider = resume_suspended_tool_loop(self, suspended, observations[-1])
                 continuation_context = ""
             else:
@@ -918,6 +935,8 @@ class AgentPlanner(LocalFallbackMixin):
                             )
                     return None, [str(exc)], provider
                 except Exception as exc:
+                    if self.cancelled and self.cancelled():
+                        return None, ["Task stopped."], provider
                     elapsed_s = perf_counter() - started
                     error_text = str(exc)
                     for secret in (self._nvidia_key, self._openai_key, self._groq_key, self._gemini_key):

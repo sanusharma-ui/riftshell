@@ -330,3 +330,54 @@ def test_external_verification_waits_for_approved_write(tmp_path, call):
     assert p._suspended_tool_loop.remaining_calls == (call,)
     p.browser_runner.assert_not_called()
     p.http_opener.assert_not_called()
+
+
+def test_directory_change_shell_command_resumes_cleanly(tmp_path):
+    target_dir = tmp_path / "dest"
+    target_dir.mkdir()
+    current = [tmp_path]
+    p = planner(
+        tmp_path,
+        turns=[done("Switched to dest directory.")],
+    )
+    p.current_dir_provider = lambda: current[0]
+    p.effective_workspace_root = lambda d: d
+    action = run(p, ToolCall("c1", "run_shell", {"command": f"goto {target_dir}"}))
+    assert action.action == "shell"
+    assert p._suspended_tool_loop is not None
+
+    # Simulate `goto` successfully changing the active directory
+    current[0] = target_dir
+    final, _, _ = resume_suspended_tool_loop(
+        p,
+        p._suspended_tool_loop,
+        {"action": "shell", "command": f"goto {target_dir}", "success": True, "output": f"Changed directory to {target_dir}"},
+    )
+    assert final is not None
+    assert final.action == "respond"
+    assert final.outcome == "completed"
+    assert "Switched to dest directory." in final.message
+
+
+def test_unexpected_directory_change_still_blocks_non_cd_command(tmp_path):
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    current = [tmp_path]
+    p = planner(tmp_path)
+    p.current_dir_provider = lambda: current[0]
+    p.effective_workspace_root = lambda d: d
+    action = run(p, ToolCall("c1", "run_shell", {"command": "echo hello"}))
+    assert action.action == "shell"
+    assert p._suspended_tool_loop is not None
+
+    # Directory changed unexpectedly after a non-cd command
+    current[0] = other_dir
+    final, _, _ = resume_suspended_tool_loop(
+        p,
+        p._suspended_tool_loop,
+        {"action": "shell", "command": "echo hello", "success": True, "output": "hello"},
+    )
+    assert final is not None
+    assert final.action == "respond"
+    assert final.outcome == "incomplete"
+    assert "directory or workspace changed" in final.message.lower()
