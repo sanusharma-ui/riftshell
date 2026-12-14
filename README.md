@@ -32,6 +32,10 @@ See the desktop workspace in a **1 minute 39 second working demo** before diving
 
 
 
+https://github.com/user-attachments/assets/00efee8e-94eb-424a-b430-8d9c6d65ab4f
+
+
+
 
 
 ## Three lanes, one input bar
